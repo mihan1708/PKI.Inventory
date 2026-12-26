@@ -4,6 +4,7 @@
 @inject AuthenticationStateProvider AuthenticationStateProvider
 @inject IJSRuntime JS
 @inject PKI.Inventory.Web.Services.BackupManager BackupManager
+@inject PKI.Inventory.Web.Services.GitUpdateManager GitUpdateManager
 <PageTitle>PKI.Inventory — Администрирование</PageTitle>
 <div class="page-heading"><div><h1>Администрирование</h1><p class="lead">Учётные записи, активные сессии и журнал действий.</p></div></div>
 @if (_message is not null) { <div class="notice @(_isError ? "notice-error" : "notice-success")">@_message</div> }
@@ -26,6 +27,12 @@
         <div class="panel"><h3>Изменение учётной записи</h3><div class="editor-grid"><label>Логин<input @bind="_editName" maxlength="100" /></label><label>Новый пароль (оставьте пустым без изменений)<input @bind="_editPassword" type="password" maxlength="200" /></label><label>Роль<select @bind="_editRole"><option value="User">Пользователь</option><option value="Admin">Администратор</option></select></label></div><div class="modal-footer"><button class="button-light" @onclick="CancelEdit">Отмена</button><button @onclick="SaveEdit">Сохранить</button></div></div>
     }
     <div class="modal-footer"><button type="button" @onclick="CreateBackup" disabled="@_backupInProgress">@(_backupInProgress ? "Создание резервной копии…" : "Создать резервную копию БД")</button><span class="muted">Путь к pg_dump определяется автоматически (в том числе PostgreSQL 18 в Program Files); при необходимости его можно указать в appsettings.json.</span></div>
+</section>
+<section class="panel">
+    <div class="section-heading"><h2>Обновление приложения</h2></div>
+    <p>Получить последнюю версию из <code>origin/main</code> и собрать приложение. После успешной сборки перезапустите сервер через значок Tray Launcher.</p>
+    <div class="modal-footer"><button @onclick="UpdateApplication" disabled="@_updateStatus.IsRunning">@(_updateStatus.IsRunning ? "Обновление…" : "Проверить и установить обновление")</button></div>
+    <div class="notice @(_updateStatus.IsError ? "notice-error" : "notice-success")" role="status">@_updateStatus.Message</div>
 </section>
 <section class="panel">
     <div class="section-heading"><h2>Автоматическое резервное копирование</h2></div>
@@ -69,7 +76,8 @@
     private string? _backupSettingsMessage; private bool _backupSettingsError;
     private PKI.Inventory.Web.Services.BackupScheduleOptions _backupSettings = new();
     private PKI.Inventory.Web.Services.BackupScheduleState? _backupState;
-    protected override async Task OnInitializedAsync() { _backupState = await BackupManager.GetStateAsync(); _backupSettings = _backupState.Settings; await Load(); }
+    private PKI.Inventory.Web.Services.GitUpdateStatus _updateStatus = new(false, false, "Проверка обновлений ещё не выполнялась.", DateTimeOffset.UtcNow);
+    protected override async Task OnInitializedAsync() { _backupState = await BackupManager.GetStateAsync(); _backupSettings = _backupState.Settings; _updateStatus = GitUpdateManager.GetStatus(); await Load(); }
     private async Task<Guid> CurrentUserId() { var state = await AuthenticationStateProvider.GetAuthenticationStateAsync(); return Guid.Parse(state.User.FindFirstValue(ClaimTypes.NameIdentifier)!); }
     private async Task Load() {
         await using var db = await DbFactory.CreateDbContextAsync();
@@ -128,6 +136,22 @@
         finally
         {
             _backupInProgress = false;
+        }
+    }
+    private async Task UpdateApplication()
+    {
+        if (!GitUpdateManager.TryStart())
+        {
+            _updateStatus = GitUpdateManager.GetStatus();
+            return;
+        }
+
+        _updateStatus = GitUpdateManager.GetStatus();
+        while (_updateStatus.IsRunning)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            _updateStatus = GitUpdateManager.GetStatus();
+            await InvokeAsync(StateHasChanged);
         }
     }
     private void Fail(string m){_message=m;_isError=true;} private void Success(string m){_message=m;_isError=false;}

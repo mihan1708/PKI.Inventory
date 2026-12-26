@@ -42,6 +42,7 @@ builder.Services.AddAuthorization(options =>
 });
 builder.Services.AddScoped<CompositionClipboard>();
 builder.Services.AddSingleton<BackupManager>();
+builder.Services.AddSingleton<GitUpdateManager>();
 builder.Services.AddSingleton<LiveSyncService>();
 builder.Services.AddScoped<DocumentTemplateLibraryService>();
 builder.Services.AddScoped<UniversalDocumentRenderer>();
