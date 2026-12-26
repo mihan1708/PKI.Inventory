@@ -1,0 +1,12 @@
+<Router AppAssembly="typeof(Program).Assembly">
+    <Found Context="routeData">
+        <AuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(Layout.MainLayout)">
+            <NotAuthorized>
+                <LayoutView Layout="typeof(Layout.MainLayout)"><p class="lead">Для просмотра раздела необходимо войти в систему.</p><a href="/login">Перейти ко входу</a></LayoutView>
+            </NotAuthorized>
+        </AuthorizeRouteView>
+    </Found>
+    <NotFound>
+        <LayoutView Layout="typeof(Layout.MainLayout)"><p>Страница не найдена.</p></LayoutView>
+    </NotFound>
+</Router>

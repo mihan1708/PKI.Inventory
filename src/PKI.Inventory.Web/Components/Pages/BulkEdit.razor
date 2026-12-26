@@ -1,0 +1,304 @@
+@using Microsoft.EntityFrameworkCore
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject LiveSyncService LiveSync
+
+@if (Open && SelectedIds.Count > 0)
+{
+    <div class="modal-backdrop" @onclick="RequestClose">
+        <section class="modal-card" @onclick:stopPropagation="true">
+            <header class="modal-header">
+                <div><h2>Массовое редактирование ПКИ</h2><p>Выбрано записей: @SelectedIds.Count. Неизменённые и пустые поля не затрагиваются.</p></div>
+                <button type="button" class="icon-button" title="Закрыть" @onclick="RequestClose">×</button>
+            </header>
+            @if (_loading) { <p>Подготовка данных…</p> }
+            else
+            {
+                <div class="editor-grid">
+                    <label>Проект
+                        <select @bind="_projectId"><option value="">Выберите проект</option>@foreach (var p in _projects) { <option value="@p.Id">@p.Name</option> }</select>
+                    </label>
+                    <label>Тип ПКИ
+                        <select @bind="_typeId"><option value="">Выберите тип</option>@foreach (var t in _types) { <option value="@t.Id">@t.Name</option> }</select>
+                    </label>
+                    <label>Обозначение <input @bind="_designation" /></label>
+                    <label>Модель <input @bind="_model" /></label>
+                    <label>Производитель <input @bind="_manufacturer" @bind:after="ManufacturerChanged" /><button type="button" class="button-light button-small bulk-clear" @onclick='() => ClearField("manufacturer")'>Очистить значение</button></label>
+                    <label>Страна производства <input @bind="_country" @bind:after="CountryChanged" /><button type="button" class="button-light button-small bulk-clear" @onclick='() => ClearField("country")'>Очистить значение</button></label>
+                    <label class="full-width">Примечание <textarea rows="3" @bind="_note" @bind:after="NoteChanged"></textarea><button type="button" class="button-light button-small bulk-clear" @onclick='() => ClearField("note")'>Очистить значение</button></label>
+                </div>
+                <p class="muted validation-hint">Если значения атрибута у всех выбранных ПКИ совпадают, оно будет показано в поле. Если различаются — поле останется пустым. Пустое поле означает «не менять». Серийный номер массово не редактируется.</p>
+                @if (_error is not null) { <div class="notice notice-error">@_error</div> }
+                @if (_preview.Count > 0)
+                {
+                    <h3>Предварительная проверка</h3>
+                    <p>Пройдут проверку: @_preview.Count(x => x.Valid) · Не пройдут: @_preview.Count(x => !x.Valid)</p>
+                    <div class="table-scroll"><table class="registry-table"><thead><tr><th>ПКИ</th><th>Изменения</th><th>Результат проверки</th></tr></thead><tbody>
+                        @foreach (var p in _preview) { <tr><td>@p.Label</td><td>@p.Changes</td><td class="@(p.Valid ? "bulk-ok" : "bulk-bad")">@(p.Valid ? "Готово к изменению" : p.Error)</td></tr> }
+                    </tbody></table></div>
+                    <footer class="modal-footer"><button type="button" class="button-light" @onclick="CancelPreview">Назад к полям</button><button type="button" class="button-light" @onclick="RequestClose">Отменить</button><button type="button" disabled="@(!_preview.Any(x => x.Valid) || _busy)" @onclick="Confirm">Подтвердить замену (@_preview.Count(x => x.Valid))</button></footer>
+                }
+                else
+                {
+                    <footer class="modal-footer"><button type="button" class="button-light" @onclick="RequestClose">Отмена</button><button type="button" disabled="@_busy" @onclick="BuildPreview">Проверить изменения</button></footer>
+                }
+            }
+        </section>
+    </div>
+}
+
+<style>
+.bulk-ok{color:#176b43}.bulk-bad{color:#a52820}.bulk-clear{margin-top:5px;align-self:flex-start}
+</style>
+
+@code {
+    [Parameter] public bool Open { get; set; }
+    [Parameter] public IReadOnlyList<Guid> SelectedIds { get; set; } = [];
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public EventCallback OnCompleted { get; set; }
+
+    private sealed class CurrentRow
+    {
+        public Guid Id { get; set; }
+        public Guid ProjectId { get; set; }
+        public string ProjectName { get; set; } = "";
+        public Guid TypeId { get; set; }
+        public string TypeName { get; set; } = "";
+        public int TypeLevel { get; set; }
+        public string Designation { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public Guid? ManufacturerId { get; set; }
+        public string ManufacturerName { get; set; } = "";
+        public Guid? CountryId { get; set; }
+        public string CountryName { get; set; } = "";
+        public string Serial { get; set; } = "";
+        public string Note { get; set; } = "";
+    }
+    private sealed class PreviewRow
+    {
+        public Guid Id { get; set; }
+        public string Label { get; set; } = "";
+        public string Changes { get; set; } = "";
+        public bool Valid { get; set; }
+        public string Error { get; set; } = "";
+    }
+
+    private List<Project> _projects = [];
+    private List<PkiType> _types = [];
+    private List<CurrentRow> _rows = [];
+    private List<PreviewRow> _preview = [];
+    private string _projectId = "", _typeId = "", _designation = "", _model = "", _manufacturer = "", _country = "", _note = "";
+    private string _initialProjectId = "", _initialTypeId = "", _initialDesignation = "", _initialModel = "", _initialManufacturer = "", _initialCountry = "", _initialNote = "";
+    private bool _loading, _busy, _initialized;
+    private bool _clearManufacturer, _clearCountry, _clearNote;
+    private string? _error;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (!Open || _initialized) return;
+        _initialized = true;
+        await InitializeAsync();
+    }
+
+    private async Task InitializeAsync()
+    {
+        _loading = true; _error = null; _preview.Clear();
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+            _types = await db.PkiTypes.AsNoTracking().OrderBy(x => x.Level).ThenBy(x => x.Name).ToListAsync();
+            var ids = SelectedIds.Distinct().ToArray();
+            _rows = await (from i in db.Items.AsNoTracking()
+                join p in db.Projects.AsNoTracking() on i.ProjectId equals p.Id
+                join m in db.ProductModels.AsNoTracking() on i.ProductModelId equals m.Id
+                join t in db.PkiTypes.AsNoTracking() on m.PkiTypeId equals t.Id
+                join mf0 in db.Manufacturers.AsNoTracking() on m.ManufacturerId equals mf0.Id into mfg
+                from mf in mfg.DefaultIfEmpty()
+                join c0 in db.Countries.AsNoTracking() on m.CountryId equals c0.Id into ctry
+                from c in ctry.DefaultIfEmpty()
+                where ids.Contains(i.Id)
+                select new CurrentRow { Id=i.Id, ProjectId=i.ProjectId, ProjectName=p.Name, TypeId=t.Id, TypeName=t.Name, TypeLevel=t.Level, Designation=i.Designation, ModelName=m.Name, ManufacturerId=m.ManufacturerId, ManufacturerName=mf==null?"":mf.Name, CountryId=m.CountryId, CountryName=c==null?"":c.Name, Serial=i.SerialNumber, Note=i.Note??"" })
+                .OrderBy(x => x.ProjectName).ThenBy(x => x.Designation).ThenBy(x => x.Serial).ToListAsync();
+            if (_rows.Count != ids.Length) throw new InvalidOperationException("Часть выбранных записей уже удалена или недоступна. Обновите реестр и повторите выбор.");
+            _initialProjectId = Common(_rows.Select(x => x.ProjectId.ToString()));
+            _initialTypeId = Common(_rows.Select(x => x.TypeId.ToString()));
+            _initialDesignation = Common(_rows.Select(x => x.Designation));
+            _initialModel = Common(_rows.Select(x => x.ModelName));
+            _initialManufacturer = Common(_rows.Select(x => x.ManufacturerName));
+            _initialCountry = Common(_rows.Select(x => x.CountryName));
+            _initialNote = Common(_rows.Select(x => x.Note));
+            _projectId = _initialProjectId; _typeId = _initialTypeId; _designation = _initialDesignation; _model = _initialModel;
+            _manufacturer = _initialManufacturer; _country = _initialCountry; _note = _initialNote;
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _loading = false; }
+    }
+
+    private static string Common(IEnumerable<string> values)
+    {
+        var list = values.ToList();
+        return list.Count > 0 && list.All(x => string.Equals(x, list[0], StringComparison.Ordinal)) ? list[0] : "";
+    }
+    private bool Changed(string value, string initial) => !string.IsNullOrWhiteSpace(value) && !string.Equals(value.Trim(), initial, StringComparison.Ordinal);
+
+    private async Task BuildPreview()
+    {
+        _busy = true; _error = null; _preview.Clear();
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            var projectChanged = Changed(_projectId, _initialProjectId);
+            var typeChanged = Changed(_typeId, _initialTypeId);
+            var designationChanged = Changed(_designation, _initialDesignation);
+            var modelChanged = Changed(_model, _initialModel);
+            var manufacturerChanged = _clearManufacturer || Changed(_manufacturer, _initialManufacturer);
+            var countryChanged = _clearCountry || Changed(_country, _initialCountry);
+            var noteChanged = _clearNote || Changed(_note, _initialNote);
+            if (!(projectChanged || typeChanged || designationChanged || modelChanged || manufacturerChanged || countryChanged || noteChanged))
+                throw new InvalidOperationException("Не указано ни одного нового значения.");
+
+            Guid? targetProject = null; if (projectChanged) { if (!Guid.TryParse(_projectId, out var pid) || !await db.Projects.AnyAsync(x => x.Id == pid)) throw new InvalidOperationException("Выберите существующий проект."); targetProject = pid; }
+            PkiType? targetType = null; if (typeChanged) { if (!Guid.TryParse(_typeId, out var tid)) throw new InvalidOperationException("Выберите существующий тип ПКИ."); targetType = await db.PkiTypes.FirstOrDefaultAsync(x => x.Id == tid); if (targetType is null) throw new InvalidOperationException("Выбранный тип ПКИ не найден."); }
+
+            var proposedIdentities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var row in _rows)
+            {
+                var preview = new PreviewRow { Id=row.Id, Label=$"{row.TypeName} / {row.ModelName} / {row.Serial}", Valid=true };
+                var nextProject = targetProject ?? row.ProjectId;
+                var nextType = targetType ?? _types.First(x => x.Id == row.TypeId);
+                var nextDesignation = designationChanged ? _designation.Trim() : row.Designation;
+                var nextModel = modelChanged ? _model.Trim() : row.ModelName;
+                var nextManufacturer = _clearManufacturer ? "" : manufacturerChanged ? _manufacturer.Trim() : row.ManufacturerName;
+                var nextCountry = _clearCountry ? "" : countryChanged ? _country.Trim() : row.CountryName;
+                var nextNote = _clearNote ? "" : noteChanged ? _note.Trim() : row.Note;
+                var changes = new List<string>();
+                if (projectChanged) changes.Add($"Проект: «{row.ProjectName}» → «{_projects.First(x=>x.Id==nextProject).Name}»");
+                if (typeChanged) changes.Add($"Тип: «{row.TypeName}» → «{nextType.Name}»");
+                if (designationChanged) changes.Add($"Обозначение: «{row.Designation}» → «{nextDesignation}»");
+                if (modelChanged) changes.Add($"Модель: «{row.ModelName}» → «{nextModel}»");
+                if (manufacturerChanged) changes.Add($"Производитель: «{row.ManufacturerName}» → «{nextManufacturer}»");
+                if (countryChanged) changes.Add($"Страна: «{row.CountryName}» → «{nextCountry}»");
+                if (noteChanged) changes.Add($"Примечание: «{row.Note}» → «{nextNote}»");
+                preview.Changes = string.Join("; ", changes);
+
+                if (string.IsNullOrWhiteSpace(nextDesignation) && string.IsNullOrWhiteSpace(nextModel)) { preview.Valid=false; preview.Error="Нужна модель или обозначение."; }
+                if (preview.Valid && projectChanged)
+                {
+                    var hasComposition = await db.CompositionPositions.AnyAsync(x => x.ChildItemId == row.Id || x.ParentItemId == row.Id);
+                    if (hasComposition) { preview.Valid=false; preview.Error="Нельзя менять проект изделия, участвующего в составе. Сначала измените его связи в разделе «Комплектование»."; }
+                }
+                if (preview.Valid && typeChanged)
+                {
+                    var parents = await db.CompositionPositions.Where(x => x.ChildItemId == row.Id).Select(x => x.ParentItemId).ToListAsync();
+                    var children = await db.CompositionPositions.Where(x => x.ParentItemId == row.Id && x.ChildItemId != null).Select(x => x.ChildItemId!.Value).ToListAsync();
+                    var parentLevels = await (from i in db.Items join m in db.ProductModels on i.ProductModelId equals m.Id join t in db.PkiTypes on m.PkiTypeId equals t.Id where parents.Contains(i.Id) select t.Level).ToListAsync();
+                    var childLevels = await (from i in db.Items join m in db.ProductModels on i.ProductModelId equals m.Id join t in db.PkiTypes on m.PkiTypeId equals t.Id where children.Contains(i.Id) select t.Level).ToListAsync();
+                    if (parentLevels.Any(level => nextType.Level >= level) || childLevels.Any(level => nextType.Level <= level)) { preview.Valid=false; preview.Error="Нарушается иерархия типов в комплектовании."; }
+                }
+                if (preview.Valid)
+                {
+                    var proposedIdentity = $"{nextType.Id:N}|{nextModel}|{nextManufacturer}|{nextCountry}|{nextDesignation}|{row.Serial}";
+                    if (!proposedIdentities.Add(proposedIdentity))
+                    {
+                        preview.Valid = false;
+                        preview.Error = "Дублирует другую выбранную запись после массовой замены.";
+                    }
+                }
+                if (preview.Valid)
+                {
+                    var mfId = manufacturerChanged ? (string.IsNullOrWhiteSpace(nextManufacturer) ? null : await db.Manufacturers.Where(x => x.Name.ToLower()==nextManufacturer.ToLower()).Select(x=>(Guid?)x.Id).FirstOrDefaultAsync()) : row.ManufacturerId;
+                    var countryId = countryChanged ? (string.IsNullOrWhiteSpace(nextCountry) ? null : await db.Countries.Where(x => x.Name.ToLower()==nextCountry.ToLower()).Select(x=>(Guid?)x.Id).FirstOrDefaultAsync()) : row.CountryId;
+                    var modelId = await db.ProductModels.Where(x => x.PkiTypeId==nextType.Id && x.Name.ToLower()==nextModel.ToLower() && x.ManufacturerId==mfId && x.CountryId==countryId).Select(x=>(Guid?)x.Id).FirstOrDefaultAsync();
+                    if (modelId.HasValue && await db.Items.AnyAsync(x => x.Id!=row.Id && x.ProductModelId==modelId && x.Designation.ToLower()==nextDesignation.ToLower() && x.SerialNumber.ToLower()==row.Serial.ToLower())) { preview.Valid=false; preview.Error="Серийный номер уже существует для этой модели и обозначения."; }
+                }
+                _preview.Add(preview);
+            }
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _busy = false; }
+    }
+
+    private async Task Confirm()
+    {
+        _busy = true; _error = null;
+        var failed = new List<string>();
+        try
+        {
+            var validIds = _preview.Where(x => x.Valid).Select(x => x.Id).ToArray();
+            foreach (var id in validIds)
+            {
+                try
+                {
+                    await using var db = await DbFactory.CreateDbContextAsync();
+                    await using var tx = await db.Database.BeginTransactionAsync();
+                    var item = await db.Items.FirstOrDefaultAsync(x => x.Id == id) ?? throw new InvalidOperationException("Запись уже удалена.");
+                    var oldModel = await db.ProductModels.FirstAsync(x => x.Id == item.ProductModelId);
+                    var typeId = Changed(_typeId,_initialTypeId) ? Guid.Parse(_typeId) : oldModel.PkiTypeId;
+                    var type = await db.PkiTypes.FirstAsync(x => x.Id == typeId);
+                    var modelName = Changed(_model,_initialModel) ? _model.Trim() : oldModel.Name;
+                    var manufacturerId = oldModel.ManufacturerId;
+                    if (_clearManufacturer) manufacturerId = null;
+                    else if (Changed(_manufacturer,_initialManufacturer))
+                    {
+                        var value = _manufacturer.Trim();
+                        var entity = string.IsNullOrWhiteSpace(value) ? null : await db.Manufacturers.FirstOrDefaultAsync(x => x.Name.ToLower()==value.ToLower());
+                        if (entity is null && !string.IsNullOrWhiteSpace(value)) { entity=new Manufacturer { Id=Guid.NewGuid(), Name=value }; db.Manufacturers.Add(entity); }
+                        manufacturerId = entity?.Id;
+                    }
+                    var countryId = oldModel.CountryId;
+                    if (_clearCountry) countryId = null;
+                    else if (Changed(_country,_initialCountry))
+                    {
+                        var value = _country.Trim();
+                        var entity = string.IsNullOrWhiteSpace(value) ? null : await db.Countries.FirstOrDefaultAsync(x => x.Name.ToLower()==value.ToLower());
+                        if (entity is null && !string.IsNullOrWhiteSpace(value)) { entity=new Country { Id=Guid.NewGuid(), Name=value }; db.Countries.Add(entity); }
+                        countryId = entity?.Id;
+                    }
+                    var model = await db.ProductModels.FirstOrDefaultAsync(x => x.PkiTypeId==type.Id && x.Name.ToLower()==modelName.ToLower() && x.ManufacturerId==manufacturerId && x.CountryId==countryId);
+                    if (model is null) { model=new ProductModel { Id=Guid.NewGuid(), PkiTypeId=type.Id, Name=modelName, ManufacturerId=manufacturerId, CountryId=countryId }; db.ProductModels.Add(model); }
+                    var designation = Changed(_designation,_initialDesignation) ? _designation.Trim() : item.Designation;
+                    if (string.IsNullOrWhiteSpace(designation) && string.IsNullOrWhiteSpace(model.Name)) throw new InvalidOperationException("Нужна модель или обозначение.");
+                    var targetProject = Changed(_projectId,_initialProjectId) ? Guid.Parse(_projectId) : item.ProjectId;
+                    if (targetProject != item.ProjectId && await db.CompositionPositions.AnyAsync(x => x.ChildItemId==id || x.ParentItemId==id)) throw new InvalidOperationException("Нельзя менять проект изделия, участвующего в составе.");
+                    if (Changed(_typeId,_initialTypeId))
+                    {
+                        var parents = await db.CompositionPositions.Where(x=>x.ChildItemId==id).Select(x=>x.ParentItemId).ToListAsync();
+                        var children = await db.CompositionPositions.Where(x=>x.ParentItemId==id && x.ChildItemId!=null).Select(x=>x.ChildItemId!.Value).ToListAsync();
+                        var parentLevels = await (from i in db.Items join m in db.ProductModels on i.ProductModelId equals m.Id join t in db.PkiTypes on m.PkiTypeId equals t.Id where parents.Contains(i.Id) select t.Level).ToListAsync();
+                        var childLevels = await (from i in db.Items join m in db.ProductModels on i.ProductModelId equals m.Id join t in db.PkiTypes on m.PkiTypeId equals t.Id where children.Contains(i.Id) select t.Level).ToListAsync();
+                        if (parentLevels.Any(level=>type.Level>=level) || childLevels.Any(level=>type.Level<=level)) throw new InvalidOperationException("Нарушается иерархия типов в комплектовании.");
+                    }
+                    if (await db.Items.AnyAsync(x=>x.Id!=id && x.ProductModelId==model.Id && x.Designation.ToLower()==designation.ToLower() && x.SerialNumber.ToLower()==item.SerialNumber.ToLower())) throw new InvalidOperationException("Серийный номер уже существует для этой модели и обозначения.");
+                    item.ProjectId=targetProject; item.ProductModelId=model.Id; item.Designation=designation;
+                    if (_clearNote) item.Note = null;
+                    else if (Changed(_note,_initialNote)) item.Note=string.IsNullOrWhiteSpace(_note)?null:_note.Trim();
+                    await db.SaveChangesAsync(); await tx.CommitAsync();
+                }
+                catch (Exception ex) { failed.Add($"{id}: {ex.GetBaseException().Message}"); }
+            }
+            LiveSync.Publish(LiveSyncService.Items, Guid.NewGuid());
+            LiveSync.Publish(LiveSyncService.Composition, Guid.NewGuid());
+            LiveSync.Publish(LiveSyncService.FinishedProducts, Guid.NewGuid());
+            LiveSync.Publish(LiveSyncService.Directories, Guid.NewGuid());
+            if (failed.Count > 0) _error = $"Сохранение завершено не полностью. Не удалось изменить записей: {failed.Count}. Повторите проверку для оставшихся записей.";
+            else { _initialized = false; await OnCompleted.InvokeAsync(); }
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _busy=false; }
+    }
+
+    private void ManufacturerChanged() => _clearManufacturer = false;
+    private void CountryChanged() => _clearCountry = false;
+    private void NoteChanged() => _clearNote = false;
+
+    private void ClearField(string field)
+    {
+        if (field == "manufacturer") { _manufacturer = ""; _clearManufacturer = true; }
+        else if (field == "country") { _country = ""; _clearCountry = true; }
+        else if (field == "note") { _note = ""; _clearNote = true; }
+        _preview.Clear();
+    }
+
+    private void CancelPreview() => _preview.Clear();
+    private async Task RequestClose() { _initialized=false; _preview.Clear(); await OnClose.InvokeAsync(); }
+}

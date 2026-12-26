@@ -1,0 +1,172 @@
+@page "/admin/document-templates"
+@attribute [Authorize(Roles = "Admin")]
+@inject DocumentTemplateLibraryService TemplateService
+@inject IJSRuntime JS
+@inject PrintSettingsService PrintSettings
+@inject PrintQueueService PrintQueue
+
+<PageTitle>PKI.Inventory — Библиотека шаблонов</PageTitle>
+<div class="page-heading">
+    <div><h1>Библиотека шаблонов документов</h1><p class="lead">Управление DOCX-шаблонами, доступными пользователям при формировании документов.</p></div>
+</div>
+@if (_error is not null) { <div class="notice notice-error">@_error</div> }
+@if (_message is not null) { <div class="notice notice-success">@_message</div> }
+<section class="panel">
+    <h2>Настройки печати</h2>
+    <label>Принтер Windows
+        <select @bind="_printerName"><option value="">Выберите принтер</option>@foreach (var p in _printers) { <option value="@p">@p</option> }</select>
+    </label>
+    <div class="modal-footer"><button class="button-light" @onclick="LoadPrinters">Обновить список принтеров</button><button @onclick="SavePrinter" disabled="@_busy">Сохранить принтер</button></div>
+    <p class="muted">Используются принтеры, установленные в Windows под учётной записью, от которой запущено приложение.</p>
+</section>
+<section class="panel">
+    <h2>Добавить шаблон</h2>
+    <div class="editor-grid">
+        <label>Название шаблона<input @bind="_newName" maxlength="100" placeholder="Например, Паспорт изделия" /></label>
+        <label>Файл DOCX<InputFile OnChange="OnAddFile" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" /></label>
+    </div>
+    <div class="modal-footer"><button type="button" @onclick="AddTemplate" disabled="@(_upload is null || _busy)">Добавить в библиотеку</button></div>
+</section>
+<section class="panel">
+    <div class="section-heading"><h2>Доступные шаблоны</h2><button class="button-light button-small" @onclick="Load">Обновить</button></div>
+    @if (_templates.Count == 0)
+    {
+        <div class="empty-state">В библиотеке пока нет шаблонов DOCX.</div>
+    }
+    else
+    {
+        <div class="table-scroll"><table><thead><tr><th>Название</th><th>Файл</th><th>Режим печати</th><th>Действия</th></tr></thead><tbody>
+        @foreach (var template in _templates)
+        {
+            <tr @key="template.Id">
+                <td>@template.Name</td><td>@template.FileName</td>
+                <td><select value="@ModeValue(template.Id)" @onchange="e => SaveTemplateMode(template.Id, e.Value?.ToString())"><option value="">Не настроен</option><option value="SimpleA4">Обычная А4</option><option value="DuplexA4">Двусторонняя А4</option><option value="BookletA4">Брошюра А4</option></select></td>
+                <td class="actions-cell">
+                    <button class="button-light button-small" @onclick="() => BeginRename(template)">Переименовать</button>
+                    <button class="button-light button-small" @onclick="() => BeginReplace(template)">Заменить файл</button>
+                    <button class="button-danger button-small" @onclick="() => Delete(template)">Удалить</button>
+                </td>
+            </tr>
+        }
+        </tbody></table></div>
+    }
+</section>
+@if (_editing is not null)
+{
+    <section class="panel">
+        @if (_replaceMode)
+        {
+            <h2>Замена файла: @_editing.Name</h2>
+            <label>Новый файл DOCX<InputFile OnChange="OnEditFile" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" /></label>
+            <div class="modal-footer"><button class="button-light" @onclick="CancelEdit">Отмена</button><button @onclick="ReplaceTemplate" disabled="@(_editUpload is null || _busy)">Заменить шаблон</button></div>
+        }
+        else
+        {
+            <h2>Переименование шаблона</h2>
+            <label>Новое название<input @bind="_rename" maxlength="100" /></label>
+            <div class="modal-footer"><button class="button-light" @onclick="CancelEdit">Отмена</button><button @onclick="RenameTemplate" disabled="@_busy">Сохранить название</button></div>
+        }
+    </section>
+}
+<p class="muted">Шаблоны хранятся на сервере в App_Data/DocumentTemplates. Удаление шаблона не удаляет ранее сформированные документы.</p>
+
+@code {
+    private const long MaxFileSize = 20 * 1024 * 1024;
+    private List<DocumentTemplateInfo> _templates = [];
+    private string _newName = "";
+    private IBrowserFile? _upload;
+    private IBrowserFile? _editUpload;
+    private DocumentTemplateInfo? _editing;
+    private string _rename = "";
+    private bool _replaceMode;
+    private bool _busy;
+    private string? _error;
+    private string? _message;
+    private List<string> _printers = [];
+    private string _printerName = "";
+    private PrintSettings _printSettings = PKI.Inventory.Web.Services.Printing.PrintSettings.Empty;
+
+    protected override async Task OnInitializedAsync() { await Load(); await LoadPrintSettings(); await LoadPrinters(); }
+    private async Task LoadPrintSettings() { _printSettings = await PrintSettings.GetAsync(); _printerName = _printSettings.PrinterName ?? ""; }
+    private async Task LoadPrinters() { try { _printers = (await PrintQueue.GetInstalledPrintersAsync()).ToList(); } catch (Exception ex) { _error = "Не удалось получить список принтеров: " + ex.GetBaseException().Message; } }
+    private string ModeValue(string id) => _printSettings.TemplateModes.TryGetValue(id, out var mode) && mode.HasValue ? mode.Value.ToString() : "";
+    private async Task SavePrinter() { try { await PrintSettings.SavePrinterAsync(_printerName); await LoadPrintSettings(); _message = "Принтер сохранён."; _error = null; } catch (Exception ex) { _error = ex.GetBaseException().Message; } }
+    private async Task SaveTemplateMode(string id, string? value) { try { PrintMode? mode = Enum.TryParse<PrintMode>(value, out var parsed) ? parsed : null; await PrintSettings.SaveTemplateModeAsync(id, mode); await LoadPrintSettings(); _message = "Режим печати шаблона сохранён."; _error = null; } catch (Exception ex) { _error = ex.GetBaseException().Message; } }
+
+    private async Task Load()
+    {
+        _error = null;
+        try { _templates = (await TemplateService.GetTemplatesAsync()).ToList(); }
+        catch (Exception ex) { _error = "Не удалось загрузить библиотеку: " + ex.GetBaseException().Message; }
+    }
+
+    private void OnAddFile(InputFileChangeEventArgs e) { _upload = e.File; }
+    private void OnEditFile(InputFileChangeEventArgs e) { _editUpload = e.File; }
+
+    private async Task AddTemplate()
+    {
+        if (_upload is null) return;
+        if (!IsDocx(_upload)) { _error = "Разрешены только файлы DOCX."; return; }
+        _busy = true; _error = null; _message = null;
+        try
+        {
+            await using var stream = _upload.OpenReadStream(MaxFileSize);
+            await TemplateService.AddOrReplaceAsync(_newName, stream, false);
+            _newName = ""; _upload = null;
+            _message = "Шаблон добавлен в библиотеку.";
+            await Load();
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _busy = false; }
+    }
+
+    private void BeginRename(DocumentTemplateInfo template)
+    {
+        _editing = template; _rename = template.Name; _replaceMode = false; _editUpload = null;
+    }
+
+    private void BeginReplace(DocumentTemplateInfo template)
+    {
+        _editing = template; _replaceMode = true; _editUpload = null;
+    }
+
+    private async Task RenameTemplate()
+    {
+        if (_editing is null) return;
+        _busy = true; _error = null; _message = null;
+        try
+        {
+            await TemplateService.RenameAsync(_editing.Id, _rename);
+            _message = "Название шаблона изменено."; _editing = null; await Load();
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _busy = false; }
+    }
+
+    private async Task ReplaceTemplate()
+    {
+        if (_editing is null || _editUpload is null) return;
+        if (!IsDocx(_editUpload)) { _error = "Разрешены только файлы DOCX."; return; }
+        _busy = true; _error = null; _message = null;
+        try
+        {
+            await using var stream = _editUpload.OpenReadStream(MaxFileSize);
+            await TemplateService.AddOrReplaceAsync(_editing.Name, stream, true);
+            _message = "Файл шаблона заменён."; _editing = null; _editUpload = null; await Load();
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _busy = false; }
+    }
+
+    private async Task Delete(DocumentTemplateInfo template)
+    {
+        var confirmed = await JS.InvokeAsync<bool>("confirm", $"Удалить шаблон «{template.Name}»? Ранее сформированные документы останутся без изменений.");
+        if (!confirmed) return;
+        _error = null; _message = null;
+        try { await TemplateService.DeleteAsync(template.Id); _message = "Шаблон удалён."; await Load(); }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+    }
+
+    private void CancelEdit() { _editing = null; _editUpload = null; }
+    private static bool IsDocx(IBrowserFile file) => file.Name.EndsWith(".docx", StringComparison.OrdinalIgnoreCase);
+}

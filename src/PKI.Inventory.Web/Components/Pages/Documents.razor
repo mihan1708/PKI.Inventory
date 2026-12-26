@@ -1,0 +1,183 @@
+@page "/documents"
+@inject DocumentGenerationService DocumentService
+@inject DocumentTemplateLibraryService TemplateService
+@inject IJSRuntime JS
+@inject PrintSettingsService PrintSettings
+@inject PrintQueueService PrintQueue
+@implements IAsyncDisposable
+
+<PageTitle>PKI.Inventory — Документация</PageTitle>
+<div class="page-heading"><div><h1>Документация</h1><p class="lead">Формирование документов по изделиям и выгрузка ранее сохранённых файлов проекта.</p></div></div>
+
+<section class="panel">
+    <h2>Формирование документов</h2>
+    <div class="registry-filters">
+        <label>Проект<select @bind="_projectFilter" @bind:after="FiltersChanged"><option value="">Выберите проект</option>@foreach (var p in _projects) { <option value="@p.Id">@p.Name</option> }</select></label>
+        <label>Статус<select @bind="_finishedFilter" @bind:after="FiltersChanged"><option value="all">Все изделия</option><option value="finished">Готовая продукция</option><option value="unfinished">Незавершённая продукция</option></select></label>
+        <fieldset class="document-format-options"><legend>Форматы документов</legend>
+            <label><input type="checkbox" checked="@(_formats.Contains("DOCX"))" @onchange='e => ToggleFormat("DOCX", e.Value is bool b && b)' /> DOCX</label>
+            <label><input type="checkbox" checked="@(_formats.Contains("PDF"))" @onchange='e => ToggleFormat("PDF", e.Value is bool b && b)' /> PDF</label>
+        </fieldset>
+    </div>
+    @if (_error is not null) { <div class="notice notice-error">@_error</div> }
+    @if (_messageForPrint is not null) { <div class="notice notice-success">@_messageForPrint</div> }
+    @if (string.IsNullOrWhiteSpace(_projectFilter))
+    {
+        <div class="empty-state">Выберите проект, чтобы загрузить изделия для формирования документов.</div>
+    }
+    @if (_roots.Count > 0)
+    {
+        <div class="finished-global-actions"><span class="muted">Корневых изделий: @_roots.Count · Выбрано: @_selectedRoots.Count</span><button class="button-light button-small" @onclick="SelectAllRoots">Выбрать все</button><button class="button-light button-small" @onclick="ClearRoots">Снять выбор</button></div>
+        <div class="table-scroll"><table class="registry-table"><thead><tr><th></th><th>Проект</th><th>Обозначение</th><th>Тип ПКИ</th><th>Модель</th><th>Серийный номер</th><th>Готовая продукция</th></tr></thead><tbody>
+        @foreach (var x in _roots) { <tr @key="x.Id"><td><input type="checkbox" checked="@_selectedRoots.Contains(x.Id)" @onchange="e => ToggleRoot(x.Id, e.Value is bool b && b)" /></td><td>@x.ProjectName</td><td>@x.Designation</td><td>@x.TypeName</td><td>@x.ModelName</td><td>@x.SerialNumber</td><td>@(x.IsFinishedProduct ? "Да" : "Нет")</td></tr> }
+        </tbody></table></div>
+        <div class="modal-footer"><button disabled="@(_selectedRoots.Count == 0 || _busy || _formats.Count == 0)" @onclick="CheckTemplates">@(_busy ? "Проверка…" : "Проверить шаблоны")</button></div>
+    }
+    @if (_checked)
+    {
+        <hr /><h3>Предварительная проверка</h3>
+        <p>Найдено изделий: @_expanded.Count · Готово: @_ready.Count · Пропущено: @(_skipped.Count + _silentSkippedCount) · Требуют выбора шаблона: @_ambiguous.Count</p>
+        @if (_ambiguous.Count > 0)
+        {
+            <h4>Выбор шаблона для неоднозначных обозначений</h4>
+            @foreach (var group in _ambiguous)
+            {
+                <div class="panel"><strong>@group.Key</strong><div class="muted">Типы: @string.Join(", ", group.Select(x => x.TypeName).Distinct())</div>
+                    <select @bind="_designationChoices[group.Key]" @bind:after="RecalculatePreview"><option value="">Выберите шаблон</option>@foreach (var t in group.First().Templates) { <option value="@t.Id">@t.FileName</option> }</select>
+                </div>
+            }
+        }
+        <h4>Документы, готовые к формированию</h4>
+        <div class="table-scroll"><table class="registry-table"><thead><tr><th>Обозначение</th><th>Тип ПКИ</th><th>Проект</th><th>Шаблон</th></tr></thead><tbody>
+        @foreach (var x in _ready) { <tr><td>@x.Designation</td><td>@x.TypeName</td><td>@x.ProjectName</td><td>@_designationChoices.GetValueOrDefault(DocumentGenerationService.NormalizeDesignation(x.Designation))</td></tr> }
+        </tbody></table></div>
+        @if (_skipped.Count > 0) { <h4>Будут пропущены</h4><ul>@foreach (var x in _skipped) { <li>@x.Designation — @x.TypeName, @x.ProjectName: @SkipReason(x)</li> }</ul> }
+        <div class="modal-footer"><button class="button-light" @onclick="BackToSelection">Назад к выбору</button><button disabled="@(_ready.Count == 0 || _busy || _ambiguous.Any(g => !_designationChoices.TryGetValue(g.Key, out var v) || string.IsNullOrWhiteSpace(v)))" @onclick="ConfirmGenerate">Сформировать документы</button></div>
+    }
+</section>
+
+<section class="panel">
+    <h2>Выгрузка ранее сформированных документов</h2>
+    <div class="registry-filters"><label>Проект<select @bind="_archiveProjectId" @bind:after="LoadArchiveFiles"><option value="">Выберите проект</option>@foreach (var p in _projects) { <option value="@p.Id">@p.Name</option> }</select></label><button class="button-light" @onclick="LoadArchiveFiles">Обновить список</button></div>
+    @if (_archiveFiles.Count > 0)
+    {
+        <div class="finished-global-actions"><span>Файлов: @_archiveFiles.Count · Выбрано: @_archiveSelected.Count</span><button class="button-light button-small" @onclick="SelectAllArchive">Выбрать все</button><button class="button-light button-small" @onclick="ClearArchiveSelection">Снять выбор</button></div>
+        @foreach (var f in _archiveFiles) { <label class="archive-file"><input type="checkbox" checked="@_archiveSelected.Contains(f)" @onchange="e => ToggleArchive(f, e.Value is bool b && b)" /> @f</label> }
+        <div class="editor-grid">
+            <label>Количество копий<input type="number" min="1" max="99" @bind="_printCopies" /></label>
+            <label>Диапазон страниц<input @bind="_printPages" placeholder="Все или 1, 3-5" /></label>
+        </div>
+        <div class="modal-footer">
+            <button class="button-light" disabled="@(_archiveSelected.Count == 0 || _busy)" @onclick="DownloadArchiveSelection">Скачать выбранные (ZIP)</button>
+            <button disabled="@(_archiveSelected.Count == 0 || _busy)" @onclick="EnqueuePrint">Печать выбранных</button>
+        </div>
+    }
+    else if (!string.IsNullOrWhiteSpace(_archiveProjectId)) { <div class="empty-state">В выбранном проекте нет сохранённых документов.</div> }
+</section>
+
+
+<section class="panel">
+    <div class="section-heading"><h2>Очередь печати</h2><button class="button-light button-small" @onclick="RefreshPrintQueue">Обновить</button></div>
+    @if (_printJobs.Count == 0) { <div class="empty-state">Заданий на печать пока нет.</div> }
+    else
+    {
+        <div class="table-scroll"><table><thead><tr><th>Документ</th><th>Принтер</th><th>Статус</th><th>Сообщение</th><th>Действия</th></tr></thead><tbody>
+        @foreach (var job in _printJobs.OrderByDescending(x => x.CreatedAt))
+        {
+            <tr @key="job.Id"><td>@job.DocumentName<br /><small>@job.CreatedAt.ToString("dd.MM.yyyy HH:mm:ss")</small></td><td>@job.PrinterName</td><td>@PrintStatusText(job.Status)</td><td>@job.Error</td><td>
+                @if (job.Status == PrintJobStatus.Queued) { <button class="button-light button-small" @onclick="() => CancelPrintJob(job.Id)">Отменить</button> }
+                @if (job.Status == PrintJobStatus.Error) { <button class="button-light button-small" @onclick="() => RetryPrintJob(job.Id)">Повторить</button> }
+            </td></tr>
+        }
+        </tbody></table></div>
+    }
+   <p class="muted">Для брошюры диапазон страниц пока трактуется как диапазон исходных страниц документа; выбор физических листов брошюры требует отдельной проверки возможностей LibreOffice 26.8 и драйвера. «Отправлено на принтер» означает, что задание принято очередью печати Windows; это не подтверждает физический выход бумаги.</p>
+</section>
+
+@if (_resultOpen)
+{
+    <div class="modal-backdrop"><div class="modal-card"><h2>Результаты формирования</h2><p>Успешно сформировано: @_generatedCount</p>
+        @if (_resultSkipped.Count > 0) { <h4>Пропущено</h4><ul>@foreach (var x in _resultSkipped) { <li>@x</li> }</ul> }
+        @if (_resultErrors.Count > 0) { <h4>Ошибки</h4><ul>@foreach (var x in _resultErrors) { <li>@x</li> }</ul> }
+        @if (_resultFileName is not null) { <button @onclick="DownloadResult">Скачать @_resultFileName</button> }
+        <button class="button-light" @onclick="CloseResult">Закрыть</button></div></div>
+}
+
+@code {
+    private List<DocumentProject> _projects = [];
+    private List<DocumentCandidate> _roots = [], _expanded = [], _ready = [], _skipped = [];
+    private List<IGrouping<string, DocumentTemplateMatch>> _ambiguous = [];
+    private List<DocumentTemplateMatch> _matches = [];
+    private HashSet<Guid> _selectedRoots = []; private Dictionary<string,string> _designationChoices = new(StringComparer.OrdinalIgnoreCase);
+    private string _projectFilter="", _finishedFilter="all", _archiveProjectId="";
+    private HashSet<string> _formats = new(StringComparer.OrdinalIgnoreCase) { "DOCX" };
+    private List<string> _archiveFiles=[]; private HashSet<string> _archiveSelected=[];
+    private bool _checked, _busy, _resultOpen; private string? _error, _resultFileName; private byte[]? _resultBytes; private string _resultContentType="application/zip";
+    private int _generatedCount, _silentSkippedCount;
+    private int _printCopies = 1;
+    private string _printPages = "";
+    private List<PrintJob> _printJobs = [];
+    private CancellationTokenSource? _queueRefreshCts; private List<string> _resultSkipped=[], _resultErrors=[];
+
+    protected override async Task OnInitializedAsync() { _projects=await DocumentService.GetProjectsAsync(); await RefreshPrintQueue(); _queueRefreshCts = new CancellationTokenSource(); _ = RefreshQueueLoop(_queueRefreshCts.Token); }
+    private async Task RefreshQueueLoop(CancellationToken ct) { using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2)); try { while (await timer.WaitForNextTickAsync(ct)) await InvokeAsync(RefreshPrintQueue); } catch (OperationCanceledException) { } }
+    private async Task RefreshPrintQueue() { try { _printJobs = (await PrintQueue.GetJobsAsync()).ToList(); StateHasChanged(); } catch { } }
+    private static string PrintStatusText(PrintJobStatus status) => status switch { PrintJobStatus.Queued => "В очереди", PrintJobStatus.Printing => "Печатается", PrintJobStatus.SentToPrinter => "Отправлено на принтер", PrintJobStatus.Error => "Ошибка", PrintJobStatus.Cancelled => "Отменено", _ => status.ToString() };
+    private async Task CancelPrintJob(Guid id) { await PrintQueue.CancelAsync(id); await RefreshPrintQueue(); }
+    private async Task RetryPrintJob(Guid id) { await PrintQueue.RetryAsync(id); await RefreshPrintQueue(); }
+    private async Task EnqueuePrint()
+    {
+        _busy = true; _error = null;
+        try
+        {
+            if (!Guid.TryParse(_archiveProjectId, out var projectId)) throw new InvalidOperationException("Сначала выберите проект с документами.");
+            if (_printCopies is < 1 or > 99) throw new InvalidOperationException("Количество копий должно быть от 1 до 99.");
+            var settings = await PrintSettings.GetAsync();
+            if (string.IsNullOrWhiteSpace(settings.PrinterName)) throw new InvalidOperationException("Администратор не настроил принтер.");
+            var docs = await DocumentService.GetPrintableDocumentsAsync(projectId, _archiveSelected);
+            var selected = new List<(string Path, string Name, PrintMode Mode)>();
+            foreach (var doc in docs)
+            {
+                if (!settings.TemplateModes.TryGetValue(doc.TemplateId, out var mode) || !mode.HasValue)
+                    throw new InvalidOperationException("Для шаблона не настроен режим печати. Обратитесь к администратору");
+                // Resolve the exact file from the selected project through the generation service's validated lookup.
+                selected.Add((await ResolveDocumentPath(projectId, doc.FileName), doc.FileName, mode.Value));
+            }
+            await PrintQueue.EnqueueAsync(selected, settings.PrinterName, NormalizePageRange(_printPages), _printCopies, null);
+            _messageForPrint = $"В очередь добавлено заданий: {selected.Count}.";
+            await RefreshPrintQueue();
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _busy = false; }
+    }
+    private string? _messageForPrint;
+    private static string NormalizePageRange(string value)
+    {
+        var raw = (value ?? "").Trim();
+        if (raw.Length == 0) return "";
+        raw = raw.Replace('–', '-').Replace('—', '-');
+        var parts = raw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || parts.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x, @"^\d+(\s*-\s*\d+)?$")))
+            throw new InvalidOperationException("Укажите диапазон страниц, например: 1, 3-5.");
+        return string.Join(';', parts.Select(x => System.Text.RegularExpressions.Regex.Replace(x, @"\s+", "")));
+    }
+    private Task<string> ResolveDocumentPath(Guid projectId, string fileName) => DocumentService.GetStoredDocumentPathAsync(projectId, fileName);
+    public async ValueTask DisposeAsync() { if (_queueRefreshCts is not null) { await _queueRefreshCts.CancelAsync(); _queueRefreshCts.Dispose(); } }
+    private async Task FiltersChanged() => await LoadRoots();
+    private async Task LoadRoots() { _error=null; _checked=false; _roots=[]; _selectedRoots.Clear(); _expanded=[]; _ready=[]; _skipped=[]; if (!Guid.TryParse(_projectFilter,out var p)) return; _roots=await DocumentService.GetCandidatesAsync(p,null,_finishedFilter); }
+    private void ToggleFormat(string format, bool enabled) { if (enabled) _formats.Add(format); else if (_formats.Count > 1) _formats.Remove(format); }
+    private void SelectAllRoots()=>_selectedRoots=_roots.Select(x=>x.Id).ToHashSet(); private void ClearRoots()=>_selectedRoots.Clear();
+    private void ToggleRoot(Guid id,bool value){if(value)_selectedRoots.Add(id);else _selectedRoots.Remove(id);}
+    private async Task CheckTemplates(){_busy=true;_error=null;try{_expanded=await DocumentService.ExpandSelectedTreeAsync(_selectedRoots);_matches=await DocumentService.MatchTemplatesAsync(_expanded);_designationChoices.Clear();foreach(var g in _matches.GroupBy(x=>x.Designation,StringComparer.OrdinalIgnoreCase)){if(g.First().Templates.Count==1)_designationChoices[g.Key]=g.First().Templates[0].Id;}BuildAmbiguous();RecalculatePreview();_checked=true;}catch(Exception ex){_error=ex.GetBaseException().Message;}finally{_busy=false;}}
+    private void BuildAmbiguous()=>_ambiguous=_matches.Where(x=>x.Templates.Count>1).GroupBy(x=>x.Designation,StringComparer.OrdinalIgnoreCase).ToList();
+    private void RecalculatePreview(){_ready=[];_skipped=[];_silentSkippedCount=_expanded.Count(x=>string.IsNullOrWhiteSpace(x.Designation));foreach(var x in _expanded){if(string.IsNullOrWhiteSpace(x.Designation))continue;var match=_matches.FirstOrDefault(m=>m.ItemId==x.Id);if(match is null||match.Templates.Count==0){_skipped.Add(x);continue;}if(!_designationChoices.ContainsKey(DocumentGenerationService.NormalizeDesignation(x.Designation)))continue;_ready.Add(x);}}
+    private static string SkipReason(DocumentCandidate x)=>string.IsNullOrWhiteSpace(x.Designation)?"пустое обозначение":"подходящий шаблон не найден";
+    private void BackToSelection(){_checked=false;}
+    private async Task ConfirmGenerate(){_busy=true;_error=null;try{var ids=_ready.Select(x=>x.Id).Distinct().ToArray();var file=await DocumentService.GenerateUniversalAsync(ids,_designationChoices,_formats);_resultBytes=file.Content;_resultFileName=file.FileName;_resultContentType=file.ContentType;_generatedCount=file.GeneratedCount;_resultErrors=file.Errors?.ToList() ?? [];_resultSkipped=_skipped.Select(x=>$"{x.Designation} — {x.TypeName}, {x.ProjectName}: {SkipReason(x)}").ToList();_resultOpen=true;await LoadArchiveFiles();}catch(Exception ex){_error=ex.GetBaseException().Message;}finally{_busy=false;}}
+    private async Task LoadArchiveFiles(){_archiveFiles=[];_archiveSelected.Clear();if(Guid.TryParse(_archiveProjectId,out var id))_archiveFiles=await DocumentService.GetProjectFilesAsync(id);}
+    private void ClearArchiveSelection()=>_archiveSelected.Clear();
+    private void SelectAllArchive()=>_archiveSelected=_archiveFiles.ToHashSet();private void ToggleArchive(string f,bool b){if(b)_archiveSelected.Add(f);else _archiveSelected.Remove(f);}
+    private async Task DownloadArchiveSelection(){_busy=true;try{var f=await DocumentService.DownloadProjectFilesAsync(Guid.Parse(_archiveProjectId),_archiveSelected);await JS.InvokeVoidAsync("pkiDocuments.download",f.FileName,f.ContentType,Convert.ToBase64String(f.Content));}catch(Exception ex){_error=ex.GetBaseException().Message;}finally{_busy=false;}}
+    private async Task DownloadResult(){if(_resultBytes is not null&&_resultFileName is not null)await JS.InvokeVoidAsync("pkiDocuments.download",_resultFileName,_resultContentType,Convert.ToBase64String(_resultBytes));}
+    private void CloseResult()=>_resultOpen=false;
+}

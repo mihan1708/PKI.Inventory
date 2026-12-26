@@ -1,0 +1,32 @@
+@implements IDisposable
+@inject AuthenticationStateProvider AuthenticationStateProvider
+@inject PKI.Inventory.Web.Services.AutomaticBackupNotifications Notifications
+@inject IJSRuntime JS
+
+@code {
+    private bool _subscribed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var authState = await AuthenticationStateProvider.GetAuthenticationStateAsync();
+        if (authState.User.Identity?.IsAuthenticated == true && authState.User.IsInRole("Admin"))
+        {
+            Notifications.BackupCompleted += OnBackupCompleted;
+            _subscribed = true;
+        }
+    }
+
+    private void OnBackupCompleted(string message)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            try { await JS.InvokeVoidAsync("pkiFeedback.showToast", message, false); }
+            catch (Exception) { }
+        });
+    }
+
+    public void Dispose()
+    {
+        if (_subscribed) Notifications.BackupCompleted -= OnBackupCompleted;
+    }
+}

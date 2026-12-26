@@ -1,0 +1,853 @@
+@page "/registry"
+@implements IAsyncDisposable
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject LiveSyncService LiveSync
+@inject IJSRuntime JS
+
+<PageTitle>PKI.Inventory — Реестр ПКИ</PageTitle>
+<div class="page-heading">
+    <div><h1>Единый реестр ПКИ</h1><p class="lead">Единый список физических изделий и их характеристик.</p></div>
+    <div class="page-actions"><button type="button" class="button-light" disabled="@(_selectedIds.Count == 0)" @onclick="OpenBulkEdit">Массовая замена атрибутов (@_selectedIds.Count)</button><button type="button" class="button-danger" disabled="@(_selectedIds.Count == 0)" @onclick="OpenBulkDelete">Удалить выбранные (@_selectedIds.Count)</button><button type="button" @onclick="OpenCreate">＋ Добавить ПКИ</button></div>
+</div>
+
+<div class="panel registry-filters">
+    <input class="search-box" @bind="_search" @bind:event="oninput" @bind:after="FiltersChanged" placeholder="Поиск по обозначению, модели, производителю или серийному номеру" />
+    <select @bind="_projectFilter" @bind:after="FiltersChanged"><option value="">Все проекты</option>@foreach (var p in _projects) { <option value="@p.Id">@p.Name</option> }</select>
+    <select @bind="_typeFilter" @bind:after="FiltersChanged"><option value="">Все типы ПКИ</option>@foreach (var t in _types) { <option value="@t.Id">@t.Name</option> }</select>
+    <span class="muted">Найдено: @_totalCount · Выбрано: @_selectedIds.Count</span>
+    <button type="button" class="button-light button-small" disabled="@(_totalCount == 0 || _loading)" @onclick="SelectAllFiltered">Выделить все отфильтрованные</button>
+    <button type="button" class="button-light button-small" disabled="@(_selectedIds.Count == 0)" @onclick="ClearSelection">Снять выделение</button>
+</div>
+
+@if (_message is not null) { <div class="notice @(_isError ? "notice-error" : "notice-success")">@_message</div> }
+
+<div class="panel table-panel">
+    @if (_loading) { <p>Загрузка реестра…</p> }
+    else if (_items.Count == 0) { <div class="empty-state"><strong>Записи не найдены</strong><p>Измените параметры поиска или добавьте первое изделие.</p></div> }
+    else {
+        <div class="table-scroll" data-live-scroll="registry"><table class="registry-table">
+            <thead><tr><th aria-label="Выбор"></th><th>Обозначение</th><th>Тип ПКИ</th><th>Модель</th><th>Производитель</th><th>Страна производства</th><th>Серийный номер</th><th>Примечание</th><th>Входит в состав</th></tr></thead>
+            <tbody>
+            @foreach (var item in _items)
+            {
+                <tr @key="item.Id" @oncontextmenu="e => ShowContextMenu(item.Id, e)" @oncontextmenu:preventDefault="true">
+                    <td><label class="selection-toggle"><input type="checkbox" aria-label="Выделить ПКИ" checked="@_selectedIds.Contains(item.Id)" @onchange="e => ToggleSelection(item.Id, e.Value is bool b && b)" /></label></td>
+                    <td>@(string.IsNullOrWhiteSpace(item.Designation) ? "—" : item.Designation)</td><td>@item.TypeName</td><td>@(string.IsNullOrWhiteSpace(item.ModelName) ? "—" : item.ModelName)</td><td>@(item.ManufacturerName ?? "—")</td><td>@(item.CountryName ?? "—")</td><td class="serial-cell">@item.SerialNumber</td><td class="note-cell">@(item.Note ?? "—")</td>
+                    <td class="parent-composition-cell">@if (!string.IsNullOrWhiteSpace(item.ParentTypeName)) { <div>@item.ParentTypeName</div><div class="muted">@item.ParentSerialNumber</div> }</td>
+                </tr>
+            }
+            </tbody>
+        </table></div>
+        <div class="registry-pagination">
+            <span class="muted">Страница @_page из @PageCount · Показано @_items.Count из @_totalCount</span>
+            <div>
+                <button type="button" class="button-light button-small" disabled="@(_page <= 1 || _loading)" @onclick="PreviousPage">Назад</button>
+                <button type="button" class="button-light button-small" disabled="@(_page >= PageCount || _loading)" @onclick="NextPage">Далее</button>
+            </div>
+        </div>
+    }
+</div>
+
+<BulkEdit Open="@_bulkEditOpen" SelectedIds="@_selectedIds.ToList()" OnClose="CloseBulkEdit" OnCompleted="BulkEditCompleted" />
+
+@if (_contextMenuOpen && _contextItemId is Guid contextId)
+{
+    <div class="registry-context-backdrop" @onclick="HideContextMenu">
+        <div class="registry-context-menu" style="left:clamp(8px, @(_contextX)px, calc(100vw - 240px));top:clamp(8px, @(_contextY)px, calc(100vh - 160px))" @onclick:stopPropagation="true">
+            <button type="button" @onclick="() => ContextEdit(contextId)">Изменить</button>
+            <button type="button" @onclick="() => ContextCopy(contextId)">Создать по образцу</button>
+            <button type="button" class="context-danger" @onclick="() => ContextDelete(contextId)">Удалить</button>
+        </div>
+    </div>
+}
+
+@if (_deleteTarget is not null)
+{
+    <div class="modal-backdrop" @onclick="CancelDelete">
+        <section class="modal-card compact-modal" @onclick:stopPropagation="true">
+            <header class="modal-header"><div><h2>Удалить ПКИ?</h2><p>Операция удалит физическое изделие из реестра.</p></div><button type="button" class="icon-button" title="Закрыть" @onclick="CancelDelete">×</button></header>
+            <p><strong>@_deleteTarget.TypeName</strong> · @_deleteTarget.ModelName · серийный номер @_deleteTarget.SerialNumber</p>
+            @if (_deleteUsage.Count > 0)
+            {
+                <div class="notice notice-error"><strong>Изделие используется в составе:</strong><ul>@foreach (var usage in _deleteUsage) { <li>@usage</li> }</ul>При удалении ссылка на физическое изделие будет снята, плановая позиция останется.</div>
+            }
+            @if (_deleteTarget.HasOwnComposition) { <p class="muted">Собственная плановая структура этого изделия будет удалена. Физические комплектующие останутся в реестре.</p> }
+            @if (_deleteError is not null) { <div class="notice notice-error">@_deleteError</div> }
+            <footer class="modal-footer"><button type="button" class="button-light" @onclick="CancelDelete">Отмена</button><button type="button" class="button-danger" @onclick="DeleteConfirmed">Удалить</button></footer>
+        </section>
+    </div>
+}
+
+@if (_bulkDeleteOpen)
+{
+    <div class="modal-backdrop" @onclick="CancelBulkDelete">
+        <section class="modal-card compact-modal" @onclick:stopPropagation="true">
+            <header class="modal-header"><div><h2>Удалить выбранные ПКИ?</h2><p>Будет удалено физических изделий: <strong>@_bulkDeleteIds.Count</strong>.</p></div><button type="button" class="icon-button" title="Закрыть" @onclick="CancelBulkDelete">×</button></header>
+            <p>Составы самих удаляемых изделий будут удалены. Плановые позиции других изделий, в которых выбранные ПКИ использовались как комплектующие, сохранятся без физической привязки.</p>
+            @if (_bulkDeleteError is not null) { <div class="notice notice-error">@_bulkDeleteError</div> }
+            <footer class="modal-footer"><button type="button" class="button-light" @onclick="CancelBulkDelete" disabled="@_bulkDeleting">Отмена</button><button type="button" class="button-danger" @onclick="ConfirmBulkDelete" disabled="@_bulkDeleting">@(_bulkDeleting ? "Удаление…" : "Подтвердить удаление")</button></footer>
+        </section>
+    </div>
+}
+
+@if (_editorOpen)
+{
+    <div class="modal-backdrop" @onclick="CloseEditor">
+        <section class="modal-card" @onclick:stopPropagation="true">
+            <header class="modal-header"><div><h2>@(_editingId is null ? (_copySourceId is null ? "Создание ПКИ" : "Создание ПКИ по образцу") : "Редактирование ПКИ")</h2><p>Одна физическая единица — одна запись реестра.</p></div><button type="button" class="icon-button" title="Закрыть" @onclick="CloseEditor">×</button></header>
+            @if (_types.Count == 0)
+            {
+                <div class="notice notice-error">Тип ПКИ не найден. Добавьте его в разделе «Справочники».</div>
+            }
+            <form @onsubmit="Save" @onsubmit:preventDefault="true">
+                <div class="editor-grid">
+                    <label>Проект <select data-live-edit-key="registry-form-project" @bind="_formProject"><option value="">Выберите проект</option>@foreach (var p in _projects) { <option value="@p.Id">@p.Name</option> }</select></label>
+                    <label>Тип ПКИ <input @bind="_formType" @bind:event="oninput" list="type-suggestions" placeholder="Начните вводить тип ПКИ" /><datalist id="type-suggestions">@foreach (var t in _types) { <option value="@t.Name"></option> }</datalist></label>
+                    <label>Обозначение <input @bind="_formDesignation" @bind:event="oninput" placeholder="Обозначение изделия (необязательно, если указана модель)" /></label>
+                    <label>Модель <input @bind="_formModel" @bind:event="oninput" list="model-suggestions" placeholder="Модель (необязательно, если указано обозначение)" /><datalist id="model-suggestions">@foreach (var m in _modelSuggestions) { <option value="@m"></option> }</datalist></label>
+                    <label>Производитель <input @bind="_formManufacturer" @bind:event="oninput" list="manufacturer-suggestions" placeholder="Производитель" /><datalist id="manufacturer-suggestions">@foreach (var m in _manufacturerSuggestions) { <option value="@m"></option> }</datalist></label>
+                    <label>Страна производства <input @bind="_formCountry" @bind:event="oninput" list="country-suggestions" placeholder="Страна" /><datalist id="country-suggestions">@foreach (var c in _countrySuggestions) { <option value="@c"></option> }</datalist></label>
+                    <label class="serial-field">Серийный номер <input @ref="_serialInput" value="@_formSerial" @oninput="OnSerialInput" placeholder="Введите или отсканируйте серийный номер" /></label>
+                    @if (_editingId is null)
+                    {
+                        <label class="full-width">Количество изделий по диапазону <input type="number" min="1" max="9999" @bind="_rangeCount" /></label>
+                        <div class="full-width serial-layout-option">
+                            <button type="button" class="button-light button-small serial-language-toggle" aria-pressed="true" title="Целевой язык серийного номера. Нажмите, чтобы переключить." @onclick="ToggleSerialLayout">@(_serialTargetRussian ? "РУС" : "EN")</button>
+                            <span class="muted">Серийный номер будет преобразован в выбранную раскладку.</span>
+                        </div>
+                    }
+                    <label class="full-width">Примечание <textarea @bind="_formNote" @bind:event="oninput" rows="3" placeholder="Дополнительная информация"></textarea></label>
+                </div>
+                <p class="muted validation-hint">Обязательно заполнить хотя бы одно поле: «Модель» или «Обозначение».</p>
+                @if (_editorError is not null) { <div class="notice notice-error">@_editorError</div> }
+                @if (_editingId is null && _createdSerials.Count > 0)
+                {
+                    <div class="created-history"><strong>Добавлено в этой сессии</strong><span class="muted">@_createdSerials.Count</span><ol>@foreach (var serial in _createdSerials) { <li>@serial</li> }</ol></div>
+                }
+                <footer class="modal-footer">
+                    <button type="button" class="button-light" @onclick="CloseEditor">Закрыть</button>
+                    @if (_editingId is null) { <button type="submit" disabled="@(!CanSave)">@(_rangeCount > 1 ? $"Создать диапазон ({_rangeCount})" : "Создать и продолжить")</button> }
+                    else { <button type="submit" disabled="@(!CanSave)">Сохранить изменения</button> }
+                </footer>
+            </form>
+        </section>
+    </div>
+}
+
+<style>
+.selection-toggle{display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.selection-toggle input{appearance:none;-webkit-appearance:none;box-sizing:border-box;width:36px;min-width:0!important;max-width:36px;flex:0 0 36px;height:20px;margin:0;border:0;border-radius:999px;background:#aeb7c2;position:relative;cursor:pointer;transition:background .15s ease}
+.selection-toggle input::before{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s ease}
+.selection-toggle input:checked{background:var(--primary,#245a86)}
+.selection-toggle input:checked::before{transform:translateX(16px)}
+.selection-toggle input:focus-visible{outline:2px solid var(--primary,#245a86);outline-offset:3px}
+
+.table-panel .table-scroll{width:100%;min-width:0;overflow-x:auto}
+.registry-table{width:100%;min-width:0;table-layout:fixed}
+.registry-table th:first-child,.registry-table td:first-child{width:44px;min-width:44px;max-width:44px;padding-left:4px;padding-right:4px;text-align:center}
+.registry-table th,.registry-table td{white-space:normal;overflow-wrap:anywhere;word-break:normal}
+.registry-table .serial-cell{white-space:normal;overflow-wrap:anywhere;font-family:Consolas,monospace}
+.registry-table .note-cell{max-width:none}
+@@media (min-width:761px){.table-panel .table-scroll{overflow-x:hidden}}
+
+</style>
+
+@code {
+    private readonly Guid _syncOrigin = Guid.NewGuid();
+    private bool _syncRefreshing;
+    private bool _syncRefreshPending;
+    private void OnLiveSyncChanged(LiveSyncService.Change change)
+    {
+        if (change.Origin == _syncOrigin || !(change.Topic is LiveSyncService.Items or LiveSyncService.Composition or LiveSyncService.Directories or LiveSyncService.Projects)) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (_syncRefreshing) { _syncRefreshPending = true; return; }
+            _syncRefreshing = true;
+            try { var scrollState = await JS.InvokeAsync<string>("pkiFeedback.captureScrollState");
+                _projects.Clear(); _types.Clear(); _modelSuggestions.Clear(); _manufacturerSuggestions.Clear(); _countrySuggestions.Clear(); await Load();
+                await JS.InvokeVoidAsync("pkiFeedback.restoreScrollState", scrollState); }
+            catch { /* Live refresh failures must not interrupt the active user workflow. */ }
+            finally
+            {
+                _syncRefreshing = false;
+                StateHasChanged();
+                if (_syncRefreshPending)
+                {
+                    _syncRefreshPending = false;
+                    OnLiveSyncChanged(new LiveSyncService.Change(change.Topic, Guid.Empty, DateTimeOffset.UtcNow));
+                }
+            }
+        });
+    }
+
+    private sealed class RegistryRow
+    {
+        public Guid Id { get; set; }
+        public Guid ProjectId { get; set; }
+        public Guid TypeId { get; set; }
+        public string Designation { get; set; } = "";
+        public string TypeName { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string? ManufacturerName { get; set; }
+        public string? CountryName { get; set; }
+        public string SerialNumber { get; set; } = "";
+        public string? Note { get; set; }
+        public bool HasOwnComposition { get; set; }
+        public string? ParentTypeName { get; set; }
+        public string? ParentSerialNumber { get; set; }
+    }
+
+    private List<RegistryRow> _items = [];
+    private HashSet<Guid> _selectedIds = [];
+    private bool _bulkEditOpen;
+    private bool _bulkDeleteOpen;
+    private bool _bulkDeleting;
+    private List<Guid> _bulkDeleteIds = [];
+    private string? _bulkDeleteError;
+    private const int PageSize = 50;
+    private int _page = 1;
+    private int _totalCount;
+    private CancellationTokenSource? _filterCts;
+    private int PageCount => Math.Max(1, (int)Math.Ceiling(_totalCount / (double)PageSize));
+    private List<Project> _projects = [];
+    private List<PkiType> _types = [];
+    private List<string> _modelSuggestions = [];
+    private List<string> _manufacturerSuggestions = [];
+    private List<string> _countrySuggestions = [];
+    private List<string> _createdSerials = [];
+    private List<string> _deleteUsage = [];
+    private string _search = "";
+    private string _projectFilter = "";
+    private string _typeFilter = "";
+    private bool _loading = true;
+    private bool _editorOpen;
+    private bool _contextMenuOpen;
+    private Guid? _contextItemId;
+    private double _contextX, _contextY;
+    private Guid? _editingId;
+    private Guid? _copySourceId;
+    private RegistryRow? _deleteTarget;
+    private string? _deleteError;
+    private string _formProject = "";
+    private string _formType = "";
+    private string _formDesignation = "";
+    private string _formModel = "";
+    private string _formManufacturer = "";
+    private string _formCountry = "";
+    private string _formSerial = "";
+    private bool _serialTargetRussian;
+    private int _rangeCount = 1;
+    private bool _saving;
+    private bool _serialInputAttached;
+    private IJSObjectReference? _serialModule;
+    private DotNetObjectReference<Registry>? _serialDotNetRef;
+    private string _formNote = "";
+    private string? _editorError;
+    private string? _message;
+    private bool _isError;
+    private ElementReference _serialInput;
+    private bool CanSave => !_saving && Guid.TryParse(_formProject, out _) && !string.IsNullOrWhiteSpace(_formType) &&
+        (!string.IsNullOrWhiteSpace(_formDesignation) || !string.IsNullOrWhiteSpace(_formModel)) && !string.IsNullOrWhiteSpace(_formSerial) && _rangeCount is >= 1 and <= 9999;
+
+
+    protected override async Task OnInitializedAsync() { LiveSync.Changed += OnLiveSyncChanged; await Load(); }
+
+    private async Task Load()
+    {
+        _loading = true;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            if (_projects.Count == 0) _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+            if (_types.Count == 0) _types = await db.PkiTypes.AsNoTracking().OrderBy(x => x.Level).ThenBy(x => x.Name).ToListAsync();
+            if (_modelSuggestions.Count == 0) _modelSuggestions = await db.ProductModels.AsNoTracking().Where(x => x.Name != "").Select(x => x.Name).Distinct().OrderBy(x => x).ToListAsync();
+            if (_manufacturerSuggestions.Count == 0) _manufacturerSuggestions = await db.Manufacturers.AsNoTracking().Select(x => x.Name).OrderBy(x => x).ToListAsync();
+            if (_countrySuggestions.Count == 0) _countrySuggestions = await db.Countries.AsNoTracking().Select(x => x.Name).OrderBy(x => x).ToListAsync();
+
+            var query = BuildRegistryQuery(db);
+            _totalCount = await query.CountAsync();
+            if (_page > PageCount) _page = PageCount;
+            _items = await query.OrderBy(x => x.Designation).ThenBy(x => x.SerialNumber).ThenBy(x => x.Id)
+                .Skip((_page - 1) * PageSize).Take(PageSize).ToListAsync();
+            var itemIds = _items.Select(x => x.Id).ToArray();
+            List<Guid> parentsWithComposition = itemIds.Length == 0 ? new() : await db.CompositionPositions.AsNoTracking().Where(x => itemIds.Contains(x.ParentItemId)).Select(x => x.ParentItemId).Distinct().ToListAsync();
+            var hasComposition = parentsWithComposition.ToHashSet();
+            foreach (var row in _items) row.HasOwnComposition = hasComposition.Contains(row.Id);
+
+            // У каждого физического изделия может быть только один непосредственный родитель.
+            var parentMap = new Dictionary<Guid, (string TypeName, string SerialNumber)>();
+            if (itemIds.Length > 0)
+            {
+                var parentRows = await (from pos in db.CompositionPositions.AsNoTracking()
+                    join parent in db.Items.AsNoTracking() on pos.ParentItemId equals parent.Id
+                    join parentModel in db.ProductModels.AsNoTracking() on parent.ProductModelId equals parentModel.Id
+                    join parentType in db.PkiTypes.AsNoTracking() on parentModel.PkiTypeId equals parentType.Id
+                    where pos.ChildItemId.HasValue && itemIds.Contains(pos.ChildItemId.Value)
+                    select new { ChildId = pos.ChildItemId!.Value, TypeName = parentType.Name, SerialNumber = parent.SerialNumber }).ToListAsync();
+                foreach (var parent in parentRows)
+                    parentMap[parent.ChildId] = (parent.TypeName, parent.SerialNumber);
+            }
+            foreach (var row in _items)
+                if (parentMap.TryGetValue(row.Id, out var parent))
+                { row.ParentTypeName = parent.TypeName; row.ParentSerialNumber = parent.SerialNumber; }
+        }
+        finally { _loading = false; }
+    }
+
+
+    private IQueryable<RegistryRow> BuildRegistryQuery(PkiDbContext db)
+    {
+        var query = from i in db.Items.AsNoTracking()
+                    join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                    join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                    join mf0 in db.Manufacturers.AsNoTracking() on pm.ManufacturerId equals mf0.Id into mfg
+                    from mf in mfg.DefaultIfEmpty()
+                    join c0 in db.Countries.AsNoTracking() on pm.CountryId equals c0.Id into ctry
+                    from c in ctry.DefaultIfEmpty()
+                    select new RegistryRow { Id=i.Id, ProjectId=i.ProjectId, TypeId=pt.Id, Designation=i.Designation, TypeName=pt.Name, ModelName=pm.Name, ManufacturerName=mf==null?null:mf.Name, CountryName=c==null?null:c.Name, SerialNumber=i.SerialNumber, Note=i.Note };
+        if (Guid.TryParse(_projectFilter, out var projectId)) query = query.Where(x => x.ProjectId == projectId);
+        if (Guid.TryParse(_typeFilter, out var typeId)) query = query.Where(x => x.TypeId == typeId);
+        if (!string.IsNullOrWhiteSpace(_search))
+        {
+            var term = _search.Trim().ToLower();
+            query = query.Where(x => x.Designation.ToLower().Contains(term) || x.TypeName.ToLower().Contains(term) || x.ModelName.ToLower().Contains(term) || (x.ManufacturerName ?? "").ToLower().Contains(term) || (x.CountryName ?? "").ToLower().Contains(term) || x.SerialNumber.ToLower().Contains(term) || (x.Note ?? "").ToLower().Contains(term));
+        }
+        return query;
+    }
+
+    private void ToggleSelection(Guid id, bool selected) { if (selected) _selectedIds.Add(id); else _selectedIds.Remove(id); }
+    private void ClearSelection() => _selectedIds.Clear();
+    private async Task SelectAllFiltered()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        _selectedIds = (await BuildRegistryQuery(db).Select(x => x.Id).ToListAsync()).ToHashSet();
+    }
+    private void OpenBulkEdit() { if (_selectedIds.Count > 0) _bulkEditOpen = true; }
+    private void CloseBulkEdit() => _bulkEditOpen = false;
+
+    private void OpenBulkDelete()
+    {
+        if (_selectedIds.Count == 0) return;
+        _bulkDeleteIds = _selectedIds.ToList();
+        _bulkDeleteError = null;
+        _bulkDeleteOpen = true;
+    }
+
+    private void CancelBulkDelete()
+    {
+        if (_bulkDeleting) return;
+        _bulkDeleteOpen = false;
+        _bulkDeleteIds.Clear();
+        _bulkDeleteError = null;
+    }
+
+    private async Task ConfirmBulkDelete()
+    {
+        if (_bulkDeleting || _bulkDeleteIds.Count == 0) return;
+        _bulkDeleting = true;
+        _bulkDeleteError = null;
+        var ids = _bulkDeleteIds.Distinct().ToArray();
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            await using var tx = await db.Database.BeginTransactionAsync();
+
+            // Удаляем собственные строки состава выбранных изделий до удаления Items.
+            await db.CompositionPositions
+                .Where(x => ids.Contains(x.ParentItemId))
+                .ExecuteDeleteAsync();
+
+            // Внешние плановые позиции остаются, но отвязываются от удаляемого Item.
+            await db.Database.ExecuteSqlInterpolatedAsync($@"
+                UPDATE public.composition_positions AS cp
+                SET designation_snapshot = i.designation,
+                    type_snapshot = pt.name,
+                    model_snapshot = pm.name,
+                    manufacturer_snapshot = m.name,
+                    country_snapshot = c.name,
+                    serial_snapshot = i.serial_number
+                FROM public.items AS i
+                JOIN public.product_models AS pm ON pm.id = i.product_model_id
+                JOIN public.pki_types AS pt ON pt.id = pm.pki_type_id
+                LEFT JOIN public.manufacturers AS m ON m.id = pm.manufacturer_id
+                LEFT JOIN public.countries AS c ON c.id = pm.country_id
+                WHERE cp.child_item_id = i.id AND i.id = ANY({ids});");
+
+            await db.CompositionPositions
+                .Where(x => x.ChildItemId.HasValue && ids.Contains(x.ChildItemId.Value))
+                .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.ChildItemId, (Guid?)null));
+
+            var deleted = await db.Items.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync();
+            await tx.CommitAsync();
+
+            _bulkDeleteOpen = false;
+            _bulkDeleteIds.Clear();
+            _selectedIds.Clear();
+            _message = $"Удалено ПКИ: {deleted}.";
+            _isError = false;
+            LiveSync.Publish(LiveSyncService.Items, _syncOrigin);
+            LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+            LiveSync.Publish(LiveSyncService.FinishedProducts, _syncOrigin);
+            await Load();
+        }
+        catch (Exception ex)
+        {
+            _bulkDeleteError = "Не удалось удалить выбранные ПКИ: " + ex.GetBaseException().Message;
+        }
+        finally { _bulkDeleting = false; }
+    }
+    private async Task BulkEditCompleted()
+    {
+        _bulkEditOpen = false; _selectedIds.Clear();
+        await Load();
+    }
+
+    private async Task FiltersChanged()
+    {
+        _filterCts?.Cancel();
+        _filterCts?.Dispose();
+        _filterCts = new CancellationTokenSource();
+        var token = _filterCts.Token;
+        _page = 1;
+        _selectedIds.Clear();
+        try { await Task.Delay(250, token); if (!token.IsCancellationRequested) await Load(); }
+        catch (OperationCanceledException) { }
+    }
+    private async Task PreviousPage() { if (_page > 1) { _page--; await Load(); } }
+    private async Task NextPage() { if (_page < PageCount) { _page++; await Load(); } }
+
+    private void OpenCreate()
+    {
+        _editingId = null; _copySourceId = null; _editorError = null; _createdSerials.Clear();
+        _formProject = "";
+        _formType = ""; _formDesignation = ""; _formModel = ""; _formManufacturer = ""; _formCountry = ""; _formSerial = ""; _serialTargetRussian = false; _rangeCount = 1; _formNote = "";
+        _editorOpen = true;
+    }
+
+    private async Task OpenEdit(Guid id)
+    {
+        var row = _items.First(x => x.Id == id);
+        _editingId = id; _copySourceId = null; _editorError = null; _createdSerials.Clear();
+        _formProject = row.ProjectId.ToString(); _formType = row.TypeName;
+        _formDesignation = row.Designation; _formModel = row.ModelName; _formManufacturer = row.ManufacturerName ?? "";
+        _formCountry = row.CountryName ?? ""; _formSerial = row.SerialNumber; _serialTargetRussian = false; _rangeCount = 1; _formNote = row.Note ?? "";
+        _editorOpen = true;
+        await Task.CompletedTask;
+    }
+
+    private void OpenCopyFrom(Guid id)
+    {
+        var row = _items.First(x => x.Id == id);
+        _editingId = null; _copySourceId = id; _editorError = null; _createdSerials.Clear();
+        _formProject = row.ProjectId.ToString(); _formType = row.TypeName;
+        _formDesignation = row.Designation; _formModel = row.ModelName; _formManufacturer = row.ManufacturerName ?? "";
+        _formCountry = row.CountryName ?? ""; _formSerial = ""; _serialTargetRussian = false; _rangeCount = 1; _formNote = row.Note ?? "";
+        _editorOpen = true; HideContextMenu();
+    }
+
+    private async Task CloseEditor()
+    {
+        if (_serialInputAttached && _serialModule is not null)
+        {
+            await _serialModule.InvokeVoidAsync("detach", _serialInput);
+            _serialInputAttached = false;
+        }
+        _editorOpen = false; _createdSerials.Clear(); _editorError = null; _copySourceId = null;
+    }
+    private void ToggleSerialLayout() => _serialTargetRussian = !_serialTargetRussian;
+
+    private void OnSerialInput(ChangeEventArgs args)
+    {
+        _formSerial = args.Value?.ToString() ?? "";
+        _editorError = null;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _serialModule = await JS.InvokeAsync<IJSObjectReference>("import", "/js/serial-input.js");
+            _serialDotNetRef = DotNetObjectReference.Create(this);
+        }
+
+        if (_serialModule is null) return;
+        if (_editorOpen && _editingId is null && !_serialInputAttached)
+        {
+            await _serialModule.InvokeVoidAsync("attach", _serialInput, _serialDotNetRef);
+            _serialInputAttached = true;
+        }
+        else if ((!_editorOpen || _editingId is not null) && _serialInputAttached)
+        {
+            await _serialModule.InvokeVoidAsync("detach", _serialInput);
+            _serialInputAttached = false;
+        }
+    }
+
+    [JSInvokable]
+    public async Task SerialInputCompleted(string value)
+    {
+        _formSerial = value;
+        if (_editorOpen && _editingId is null && !string.IsNullOrWhiteSpace(value) && CanSave)
+            await Save();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        LiveSync.Changed -= OnLiveSyncChanged;
+        _filterCts?.Cancel();
+        _filterCts?.Dispose();
+        if (_serialModule is not null)
+        {
+            try
+            {
+                if (_serialInputAttached) await _serialModule.InvokeVoidAsync("detach", _serialInput);
+                await _serialModule.DisposeAsync();
+            }
+            catch (JSDisconnectedException) { }
+        }
+        _serialDotNetRef?.Dispose();
+    }
+
+    private void ShowContextMenu(Guid id, MouseEventArgs e)
+    {
+        _contextItemId = id;
+        _contextX = Math.Clamp(e.ClientX, 8, 1000);
+        _contextY = Math.Clamp(e.ClientY, 8, 700);
+        _contextMenuOpen = true;
+    }
+    private void HideContextMenu() { _contextMenuOpen = false; _contextItemId = null; }
+    private void ContextEdit(Guid id) { HideContextMenu(); OpenEdit(id); }
+    private void ContextCopy(Guid id) { HideContextMenu(); OpenCopyFrom(id); }
+    private void ContextDelete(Guid id) { HideContextMenu(); AskDelete(id); }
+
+    private async Task<Guid?> ResolveManufacturerAsync(PkiDbContext db, string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var clean = value.Trim();
+        var entity = await db.Manufacturers.FirstOrDefaultAsync(x => x.Name.ToLower() == clean.ToLower());
+        if (entity is not null) return entity.Id;
+        entity = new Manufacturer { Id = Guid.NewGuid(), Name = clean };
+        db.Manufacturers.Add(entity);
+        return entity.Id;
+    }
+
+    private async Task<Guid?> ResolveCountryAsync(PkiDbContext db, string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var clean = value.Trim();
+        var entity = await db.Countries.FirstOrDefaultAsync(x => x.Name.ToLower() == clean.ToLower());
+        if (entity is not null) return entity.Id;
+        entity = new Country { Id = Guid.NewGuid(), Name = clean };
+        db.Countries.Add(entity);
+        return entity.Id;
+    }
+
+    // Converts the entered keyboard layout to the explicitly selected target language.
+    private static string ConvertSerialLayout(string value, bool targetRussian)
+    {
+        const string russianLower = "йцукенгшщзхъфывапролджэячсмитьбю";
+        const string englishLower = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+        const string russianUpper = "ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ";
+        const string englishUpper = "QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>";
+
+        var hasRussian = value.Any(ch => ch >= '\u0400' && ch <= '\u04FF');
+        var hasLatin = value.Any(ch => ch is >= 'A' and <= 'Z' or >= 'a' and <= 'z');
+        if ((targetRussian && !hasLatin) || (!targetRussian && !hasRussian)) return value;
+
+        var sourceLower = targetRussian ? englishLower : russianLower;
+        var targetLower = targetRussian ? russianLower : englishLower;
+        var sourceUpper = targetRussian ? englishUpper : russianUpper;
+        var targetUpper = targetRussian ? russianUpper : englishUpper;
+        var specialFrom = targetRussian ? "`~@#$^&" : "ёЁ\"№;:?";
+        var specialTo = targetRussian ? "ёЁ\"№;:?" : "`~@#$^&";
+        var result = new System.Text.StringBuilder(value.Length);
+        foreach (var character in value)
+        {
+            var lowerIndex = sourceLower.IndexOf(character);
+            if (lowerIndex >= 0) { result.Append(targetLower[lowerIndex]); continue; }
+            var upperIndex = sourceUpper.IndexOf(character);
+            if (upperIndex >= 0) { result.Append(targetUpper[upperIndex]); continue; }
+            var specialIndex = specialFrom.IndexOf(character);
+            if (specialIndex >= 0) { result.Append(specialTo[specialIndex]); continue; }
+            result.Append(character);
+        }
+        return result.ToString();
+    }
+
+    private async Task Save()
+    {
+        if (_saving) return;
+        _saving = true;
+        try { await SaveCore(); }
+        finally { _saving = false; }
+    }
+
+    private async Task SaveCore()
+    {
+        _editorError = null;
+        if (string.IsNullOrWhiteSpace(_formDesignation) && string.IsNullOrWhiteSpace(_formModel))
+        { _editorError = "Заполните хотя бы одно поле: «Модель» или «Обозначение»."; return; }
+        if (!Guid.TryParse(_formProject, out var projectId) || string.IsNullOrWhiteSpace(_formType) || string.IsNullOrWhiteSpace(_formSerial))
+        { _editorError = "Заполните проект, тип ПКИ и серийный номер."; return; }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        try
+        {
+            if (!await db.Projects.AnyAsync(x => x.Id == projectId)) { _editorError = "Выбранный проект не найден."; return; }
+            var typeText = _formType.Trim();
+            var type = await db.PkiTypes.FirstOrDefaultAsync(x => x.Name.ToLower() == typeText.ToLower());
+            if (type is null) { _editorError = "Тип ПКИ не найден. Добавьте его в разделе «Справочники»."; return; }
+
+            var manufacturerId = await ResolveManufacturerAsync(db, _formManufacturer);
+            var countryId = await ResolveCountryAsync(db, _formCountry);
+            var cleanModel = _formModel.Trim();
+            var model = await db.ProductModels.FirstOrDefaultAsync(x => x.PkiTypeId == type.Id && x.Name.ToLower() == cleanModel.ToLower() && x.ManufacturerId == manufacturerId && x.CountryId == countryId);
+            if (model is null)
+            {
+                model = new ProductModel { Id = Guid.NewGuid(), PkiTypeId = type.Id, Name = cleanModel, ManufacturerId = manufacturerId, CountryId = countryId };
+                db.ProductModels.Add(model);
+            }
+
+            var designation = _formDesignation.Trim();
+            var serial = (_editingId is null ? ConvertSerialLayout(_formSerial, _serialTargetRussian) : _formSerial).Trim();
+            var duplicate = await db.Items.AnyAsync(x => x.ProductModelId == model.Id && x.Designation.ToLower() == designation.ToLower() && x.SerialNumber.ToLower() == serial.ToLower() && (_editingId == null || x.Id != _editingId.Value));
+            if (duplicate) { _editorError = "Такой серийный номер уже зарегистрирован для этой модели и обозначения."; await _serialInput.FocusAsync(); return; }
+
+            if (_editingId is Guid editingId)
+            {
+                var item = await db.Items.FirstOrDefaultAsync(x => x.Id == editingId);
+                if (item is null) { _editorError = "Изделие не найдено. Обновите реестр."; return; }
+                var parentIds = await db.CompositionPositions.AsNoTracking()
+                    .Where(x => x.ChildItemId == editingId)
+                    .Select(x => x.ParentItemId)
+                    .Distinct()
+                    .ToListAsync();
+                var childIds = await db.CompositionPositions.AsNoTracking()
+                    .Where(x => x.ParentItemId == editingId && x.ChildItemId != null)
+                    .Select(x => x.ChildItemId!.Value)
+                    .Distinct()
+                    .ToListAsync();
+                var hasComposition = parentIds.Count > 0 || childIds.Count > 0 || await db.CompositionPositions.AnyAsync(x => x.ParentItemId == editingId);
+
+                // Project membership is constrained by composition; model/type changes are allowed
+                // only when the resulting type level remains valid on every direct composition edge.
+                if (hasComposition && item.ProjectId != projectId)
+                { _editorError = "Нельзя менять проект изделия, участвующего в составе. Сначала необходимо изменить его связи в разделе «Комплектование»."; return; }
+
+                if (parentIds.Count > 0)
+                {
+                    var parentLevels = await (from parent in db.Items.AsNoTracking()
+                        join parentModel in db.ProductModels.AsNoTracking() on parent.ProductModelId equals parentModel.Id
+                        join parentType in db.PkiTypes.AsNoTracking() on parentModel.PkiTypeId equals parentType.Id
+                        where parentIds.Contains(parent.Id)
+                        select new { parent.SerialNumber, parentType.Name, parentType.Level }).ToListAsync();
+                    var invalidParent = parentLevels.FirstOrDefault(x => type.Level >= x.Level);
+                    if (invalidParent is not null)
+                    {
+                        _editorError = $"Нельзя изменить тип ПКИ: уровень изделия должен быть строго ниже уровня родителя «{invalidParent.Name}» (серийный номер {invalidParent.SerialNumber}).";
+                        return;
+                    }
+                }
+
+                if (childIds.Count > 0)
+                {
+                    var childLevels = await (from child in db.Items.AsNoTracking()
+                        join childModel in db.ProductModels.AsNoTracking() on child.ProductModelId equals childModel.Id
+                        join childType in db.PkiTypes.AsNoTracking() on childModel.PkiTypeId equals childType.Id
+                        where childIds.Contains(child.Id)
+                        select new { child.SerialNumber, childType.Name, childType.Level }).ToListAsync();
+                    var invalidChild = childLevels.FirstOrDefault(x => type.Level <= x.Level);
+                    if (invalidChild is not null)
+                    {
+                        _editorError = $"Нельзя изменить тип ПКИ: уровень изделия должен быть строго выше уровня непосредственного компонента «{invalidChild.Name}» (серийный номер {invalidChild.SerialNumber}).";
+                        return;
+                    }
+                }
+
+                // ProductModel is shared by items. Reuse or create the matching model; never
+                // mutate a shared ProductModel and thereby change other registered items.
+                item.ProjectId = projectId; item.ProductModelId = model.Id; item.Designation = designation;
+                item.SerialNumber = serial; item.Note = string.IsNullOrWhiteSpace(_formNote) ? null : _formNote.Trim();
+                await db.SaveChangesAsync();
+                var manufacturerName = manufacturerId is Guid resolvedManufacturerId
+                    ? await db.Manufacturers.Where(x => x.Id == resolvedManufacturerId).Select(x => x.Name).FirstOrDefaultAsync()
+                    : null;
+                var countryName = countryId is Guid resolvedCountryId
+                    ? await db.Countries.Where(x => x.Id == resolvedCountryId).Select(x => x.Name).FirstOrDefaultAsync()
+                    : null;
+
+                // Keep composition snapshots in sync with the edited physical item.
+                // The update is scoped to positions where this item is linked as a child;
+                // all changes participate in the same transaction as the item update.
+                await db.CompositionPositions
+                    .Where(x => x.ChildItemId == editingId)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.DesignationSnapshot, designation)
+                        .SetProperty(x => x.TypeSnapshot, type.Name)
+                        .SetProperty(x => x.ModelSnapshot, model.Name)
+                        .SetProperty(x => x.ManufacturerSnapshot, manufacturerName)
+                        .SetProperty(x => x.CountrySnapshot, countryName)
+                        .SetProperty(x => x.SerialSnapshot, serial));
+
+                await transaction.CommitAsync();
+                LiveSync.Publish(LiveSyncService.Items, _syncOrigin);
+                LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+                LiveSync.Publish(LiveSyncService.FinishedProducts, _syncOrigin);
+                LiveSync.Publish(LiveSyncService.Directories, _syncOrigin);
+                _message = "Изделие обновлено."; _isError = false; await CloseEditor(); await Load();
+            }
+            else
+            {
+                if (_rangeCount is < 1 or > 9999)
+                { _editorError = "Количество должно быть от 1 до 9999."; return; }
+                var serials = BuildSerialRange(serial, _rangeCount, out var rangeError);
+                if (rangeError is not null) { _editorError = rangeError; return; }
+                var normalizedSerials = serials.Select(x => x.Trim()).ToArray();
+                if (normalizedSerials.Distinct(StringComparer.OrdinalIgnoreCase).Count() != normalizedSerials.Length)
+                { _editorError = "В диапазоне получились повторяющиеся серийные номера."; return; }
+                var existing = await db.Items.AsNoTracking()
+                    .Where(x => x.ProductModelId == model.Id && x.Designation.ToLower() == designation.ToLower())
+                    .Select(x => x.SerialNumber.ToLower()).ToListAsync();
+                var duplicateSerial = normalizedSerials.FirstOrDefault(x => existing.Contains(x.ToLowerInvariant()));
+                if (duplicateSerial is not null)
+                { _editorError = $"Серийный номер {duplicateSerial} уже зарегистрирован для этой модели и обозначения. Диапазон не создан."; return; }
+                foreach (var serialValue in normalizedSerials)
+                    db.Items.Add(new Item { Id = Guid.NewGuid(), ProjectId = projectId, ProductModelId = model.Id, Designation = designation, SerialNumber = serialValue, Note = string.IsNullOrWhiteSpace(_formNote) ? null : _formNote.Trim() });
+                await db.SaveChangesAsync(); await transaction.CommitAsync();
+                LiveSync.Publish(LiveSyncService.Items, _syncOrigin);
+                LiveSync.Publish(LiveSyncService.Directories, _syncOrigin);
+                for (var i = normalizedSerials.Length - 1; i >= 0; i--) _createdSerials.Insert(0, normalizedSerials[i]);
+                _formSerial = ""; _rangeCount = 1;
+                _message = normalizedSerials.Length == 1
+                    ? $"Изделие с серийным номером {normalizedSerials[0]} создано."
+                    : $"Создано изделий: {normalizedSerials.Length}. Диапазон: {normalizedSerials[0]} — {normalizedSerials[^1]}.";
+                _isError = false;
+                await Load(); await _serialInput.FocusAsync();
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            await transaction.RollbackAsync();
+            var detail = ex.GetBaseException().Message;
+            _editorError = detail.Contains("ux_items_model_designation_serial_ci", StringComparison.OrdinalIgnoreCase)
+                ? "Такой серийный номер уже зарегистрирован для этой модели и обозначения."
+                : detail.Contains("ux_product_models_identity_ci", StringComparison.OrdinalIgnoreCase)
+                    ? "Такая модель уже существует. Обновите форму и повторите попытку."
+                    : "Не удалось сохранить запись: " + detail;
+            await _serialInput.FocusAsync();
+        }
+        catch (Exception ex)
+        {
+            await transaction.RollbackAsync(); _editorError = "Ошибка сохранения: " + ex.GetBaseException().Message;
+        }
+    }
+
+    private static List<string> BuildSerialRange(string initialSerial, int count, out string? error)
+    {
+        error = null;
+        if (count == 1) return [initialSerial];
+        if (initialSerial.Length < 4 || !initialSerial[^4..].All(char.IsAsciiDigit))
+        { error = "Для массового создания серийный номер должен оканчиваться четырьмя цифрами."; return []; }
+        var prefix = initialSerial[..^4];
+        var start = int.Parse(initialSerial[^4..], System.Globalization.CultureInfo.InvariantCulture);
+        if (start + count - 1 > 9999)
+        { error = "Диапазон выходит за пределы последних четырёх цифр (9999)."; return []; }
+        return Enumerable.Range(start, count)
+            .Select(value => prefix + value.ToString("D4", System.Globalization.CultureInfo.InvariantCulture)).ToList();
+    }
+
+    private async Task AskDelete(Guid id)
+    {
+        HideContextMenu(); _deleteError = null; _deleteUsage.Clear();
+        _deleteTarget = _items.FirstOrDefault(x => x.Id == id);
+        if (_deleteTarget is null) return;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var links = await db.CompositionPositions.AsNoTracking().Where(x => x.ChildItemId != null)
+            .Select(x => new { x.ParentItemId, ChildId = x.ChildItemId!.Value }).ToListAsync();
+        var directParents = links.Where(x => x.ChildId == id).Select(x => x.ParentItemId).Distinct().ToList();
+        foreach (var directParentId in directParents)
+        {
+            var pathIds = new List<Guid>();
+            var currentId = directParentId;
+            var visited = new HashSet<Guid>();
+            while (visited.Add(currentId))
+            {
+                pathIds.Add(currentId);
+                var ancestor = links.FirstOrDefault(x => x.ChildId == currentId);
+                if (ancestor is null) break;
+                currentId = ancestor.ParentItemId;
+            }
+            pathIds.Reverse();
+            var pathRows = await (from i in db.Items.AsNoTracking()
+                join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                where pathIds.Contains(i.Id)
+                select new { i.Id, TypeName = pt.Name, ModelName = pm.Name, i.SerialNumber }).ToListAsync();
+            var byId = pathRows.ToDictionary(x => x.Id);
+            _deleteUsage.Add(string.Join(" → ", pathIds.Where(byId.ContainsKey).Select(pid => $"{byId[pid].TypeName} / {byId[pid].ModelName} / {byId[pid].SerialNumber}")));
+        }
+        if (_deleteUsage.Count == 0)
+        {
+            var targetId = _deleteTarget.Id;
+            _deleteTarget = null;
+            await DeleteItemAsync(targetId);
+        }
+    }
+
+    private void CancelDelete() { _deleteTarget = null; _deleteUsage.Clear(); _deleteError = null; }
+
+    private async Task DeleteConfirmed()
+    {
+        if (_deleteTarget is null) return;
+        var targetId = _deleteTarget.Id;
+        await DeleteItemAsync(targetId);
+    }
+
+    private async Task DeleteItemAsync(Guid id)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var item = await db.Items.FirstOrDefaultAsync(x => x.Id == id);
+        if (item is null) { CancelDelete(); await Load(); return; }
+        try
+        {
+            await using var tx = await db.Database.BeginTransactionAsync();
+            await db.CompositionPositions
+                .Where(x => x.ParentItemId == id)
+                .ExecuteDeleteAsync();
+            var itemIds = new[] { id };
+            await db.Database.ExecuteSqlInterpolatedAsync($@"
+                UPDATE public.composition_positions AS cp
+                SET designation_snapshot = i.designation,
+                    type_snapshot = pt.name,
+                    model_snapshot = pm.name,
+                    manufacturer_snapshot = m.name,
+                    country_snapshot = c.name,
+                    serial_snapshot = i.serial_number
+                FROM public.items AS i
+                JOIN public.product_models AS pm ON pm.id = i.product_model_id
+                JOIN public.pki_types AS pt ON pt.id = pm.pki_type_id
+                LEFT JOIN public.manufacturers AS m ON m.id = pm.manufacturer_id
+                LEFT JOIN public.countries AS c ON c.id = pm.country_id
+                WHERE cp.child_item_id = i.id AND i.id = ANY({itemIds});");
+
+            await db.CompositionPositions
+                .Where(x => x.ChildItemId == id)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.ChildItemId, (Guid?)null));
+            await db.Items.Where(x => x.Id == id).ExecuteDeleteAsync();
+            await tx.CommitAsync();
+            LiveSync.Publish(LiveSyncService.Items, _syncOrigin);
+            LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+            LiveSync.Publish(LiveSyncService.FinishedProducts, _syncOrigin);
+            _message = $"ПКИ с серийным номером {item.SerialNumber} удалено."; _isError = false;
+            CancelDelete(); await Load();
+        }
+        catch (Exception ex)
+        {
+            var error = "Не удалось удалить ПКИ: " + ex.GetBaseException().Message;
+            if (_deleteUsage.Count > 0) _deleteError = error;
+            else { _message = error; _isError = true; }
+        }
+    }
+
+}

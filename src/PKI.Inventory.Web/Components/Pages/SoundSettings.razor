@@ -1,0 +1,24 @@
+@page "/settings/sound"
+@implements IAsyncDisposable
+@inject IJSRuntime JS
+<PageTitle>Настройки звука — PKI.Inventory</PageTitle>
+<div class="page-heading"><div><h1>Настройки звука</h1><p class="lead">Звуковые сигналы и голосовые подсказки комплектования.</p></div></div>
+<section class="panel sound-settings">
+    <label>Громкость: <strong>@_volume%</strong><input type="range" min="0" max="100" step="1" @bind="_volume" @bind:event="oninput" @bind:after="Save" /></label>
+    <label class="sound-mute"><input type="checkbox" @bind="_muted" @bind:after="Save" /> Mute — отключить все звуки и голосовые подсказки</label>
+    <div class="sound-setting-row"><label>Звук ошибки (файл из wwwroot/Sounds)<input @bind="_errorSound" @bind:event="oninput" @bind:after="Save" placeholder="error.mp3" /></label><button class="button-light" @onclick='() => Preview("error")'>Проверить</button></div>
+    <div class="sound-setting-row"><label>Звук успешного действия (файл из wwwroot/Sounds)<input @bind="_successSound" @bind:event="oninput" @bind:after="Save" placeholder="success.mp3" /></label><button class="button-light" @onclick='() => Preview("success")'>Проверить</button></div>
+    <p class="muted">Чтобы использовать собственные сигналы, поместите аудиофайлы в папку <code>wwwroot/Sounds</code> рядом с приложением и укажите здесь их имена. Поддерживаются форматы, воспроизводимые браузером (например, MP3, WAV, OGG).</p>
+    <p class="muted">Голосовые подсказки используют русский системный голос браузера. Если он недоступен, комплектование продолжит работать без озвучивания.</p>
+</section>
+@code {
+    private int _volume = 70; private bool _muted; private string _errorSound = "error.mp3"; private string _successSound = "success.mp3";
+    private DotNetObjectReference<SoundSettings>? _muteDotNetRef;
+    protected override async Task OnAfterRenderAsync(bool firstRender) { if (firstRender) { var s = await JS.InvokeAsync<SoundPrefs>("pkiFeedback.getSettings"); _volume=s.volume; _muted=s.muted; _errorSound=s.errorSound; _successSound=s.successSound; _muteDotNetRef=DotNetObjectReference.Create(this); await JS.InvokeVoidAsync("pkiFeedback.attachMuteListener", _muteDotNetRef); StateHasChanged(); } }
+    [JSInvokable]
+    public Task SyncMuteState(bool muted) => InvokeAsync(() => { _muted = muted; StateHasChanged(); });
+    private async Task Save() => await JS.InvokeVoidAsync("pkiFeedback.setSettings", new { volume=_volume, muted=_muted, errorSound=_errorSound, successSound=_successSound });
+    private async Task Preview(string kind) { await Save(); await JS.InvokeVoidAsync("pkiFeedback.preview", kind); }
+    public async ValueTask DisposeAsync() { try { await JS.InvokeVoidAsync("pkiFeedback.detachMuteListener", _muteDotNetRef); } catch { } _muteDotNetRef?.Dispose(); }
+    private sealed class SoundPrefs { public int volume {get;set;}=70; public bool muted {get;set;} public string errorSound {get;set;}="error.mp3"; public string successSound {get;set;}="success.mp3"; }
+}

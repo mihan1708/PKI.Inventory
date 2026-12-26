@@ -1,0 +1,50 @@
+@inherits LayoutComponentBase
+@implements IAsyncDisposable
+@inject IJSRuntime JS
+<BackupNotificationHost />
+<div class="shell">
+    <aside class="sidebar">
+        <div class="brand">PKI.Inventory <small>Система учёта</small></div>
+        <nav class="sidebar-nav">
+            <NavLink href="/" Match="NavLinkMatch.All">Обзор</NavLink>
+            <NavLink href="/projects">Проекты</NavLink>
+            <NavLink href="/registry">Единый реестр ПКИ</NavLink>
+            <NavLink href="/composition">Комплектование</NavLink>
+            <NavLink href="/finished-products">Готовая продукция</NavLink>
+            <NavLink href="/documents">Документация</NavLink>
+            <NavLink href="/directories">Справочники</NavLink>
+            <NavLink href="/settings/sound">Настройки звука</NavLink>
+            <AuthorizeView Roles="Admin"><Authorized><NavLink href="/admin">Администрирование</NavLink><NavLink href="/admin/document-templates">Библиотека шаблонов</NavLink></Authorized></AuthorizeView>
+        </nav>
+        <div class="sidebar-tools">
+            <button type="button" class="nav-mute-button" @onclick="ToggleMute" aria-pressed="@_muted">@(_muted ? "Звук: ВЫКЛ" : "Звук: ВКЛ")</button>
+        </div>
+        <div class="sidebar-bottom"><span class="status-dot"></span><span>Подключение к базе данных</span></div>
+    </aside>
+    <main>
+        <header class="topbar"><AuthorizeView><Authorized><span>@context.User.Identity?.Name · @(context.User.IsInRole("Admin") ? "Администратор" : "Пользователь")</span><a href="/logout">Выйти</a></Authorized></AuthorizeView></header>
+        @Body
+    </main>
+</div>
+
+@code {
+    private bool _muted;
+    private DotNetObjectReference<MainLayout>? _muteDotNetRef;
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try { var settings = await JS.InvokeAsync<SoundState>("pkiFeedback.getSettings"); _muted = settings.muted; _muteDotNetRef = DotNetObjectReference.Create(this); await JS.InvokeVoidAsync("pkiFeedback.attachMuteListener", _muteDotNetRef); StateHasChanged(); } catch { }
+    }
+    private async Task ToggleMute()
+    {
+        try { _muted = await JS.InvokeAsync<bool>("pkiFeedback.toggleMute"); } catch { }
+    }
+    [JSInvokable]
+    public Task SyncMuteState(bool muted) => InvokeAsync(() => { _muted = muted; StateHasChanged(); });
+    public async ValueTask DisposeAsync()
+    {
+        try { await JS.InvokeVoidAsync("pkiFeedback.detachMuteListener", _muteDotNetRef); } catch { }
+        _muteDotNetRef?.Dispose();
+    }
+    private sealed class SoundState { public bool muted { get; set; } }
+}

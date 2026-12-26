@@ -1,0 +1,315 @@
+@page "/finished-products"
+@implements IDisposable
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject IJSRuntime JS
+@inject LiveSyncService LiveSync
+
+<PageTitle>PKI.Inventory — Готовая продукция</PageTitle>
+<div class="page-heading">
+    <div><h1>Готовая продукция</h1><p class="lead">Реестр изделий, зарегистрированных как готовая продукция.</p></div>
+</div>
+
+@if (_error is not null) { <div class="notice notice-error">@_error</div> }
+@if (_message is not null) { <div class="notice notice-success">@_message</div> }
+
+<section class="panel finished-register-panel">
+    <h2>Добавить готовую продукцию</h2>
+    <p class="muted">Выберите уже зарегистрированное изделие из единого реестра. Новая запись изделия не создаётся.</p>
+    <div class="registry-filters">
+        <select @bind="_selectedProject" @bind:after="ProjectChanged"><option value="">Выберите проект</option>@foreach (var project in _projects) { <option value="@project.Id">@project.Name</option> }</select>
+        <input class="search-box" disabled="@(!Guid.TryParse(_selectedProject, out _))" @bind="_candidateSearch" @bind:event="oninput" @bind:after="LoadCandidates" placeholder="Поиск по обозначению, типу, модели или серийному номеру" />
+    </div>
+    @if (!Guid.TryParse(_selectedProject, out _))
+    {
+        <div class="empty-state">Сначала выберите проект. Данные других проектов отображаться не будут.</div>
+    }
+    else if (_candidates.Count == 0)
+    {
+        <div class="empty-state">Нет доступных изделий для регистрации. Возможно, все изделия уже зарегистрированы как готовая продукция.</div>
+    }
+    else
+    {
+        <div class="table-scroll" data-live-scroll="finished-products"><table class="registry-table">
+            <thead><tr><th>Проект</th><th>Обозначение</th><th>Тип ПКИ</th><th>Модель</th><th>Серийный номер</th><th>Действие</th></tr></thead>
+            <tbody>
+            @foreach (var item in _candidates)
+            {
+                <tr @key="item.Id">
+                    <td>@item.ProjectName</td><td>@(string.IsNullOrWhiteSpace(item.Designation) ? "—" : item.Designation)</td><td>@item.TypeName</td><td>@(string.IsNullOrWhiteSpace(item.ModelName) ? "—" : item.ModelName)</td><td class="serial-cell">@item.SerialNumber</td>
+                    <td><button type="button" class="button-light button-small" @onclick="() => Register(item.Id)">Зарегистрировать</button></td>
+                </tr>
+            }
+            </tbody>
+        </table></div>
+        @if (_candidateLimitReached) { <p class="muted">Показаны первые 100 совпадений. Уточните поиск или выберите проект.</p> }
+    }
+</section>
+
+<section class="panel table-panel finished-list-panel">
+    <h2>Зарегистрированная готовая продукция</h2>
+    @if (!Guid.TryParse(_selectedProject, out _)) { <div class="empty-state">Выберите проект для просмотра готовой продукции.</div> }
+    else if (_loading) { <p>Загрузка…</p> }
+    else if (_finished.Count == 0) { <div class="empty-state">В выбранном проекте готовая продукция ещё не зарегистрирована.</div> }
+    else
+    {
+        <div class="finished-global-actions"><button type="button" class="button-light button-small" @onclick="ExpandAll">Раскрыть все составы</button><button type="button" class="button-light button-small" @onclick="CollapseAll">Свернуть все составы</button></div>
+        <div class="table-scroll"><table class="registry-table">
+            <thead><tr><th></th><th>Проект</th><th>Обозначение</th><th>Тип ПКИ</th><th>Модель</th><th>Серийный номер</th><th>Действия</th></tr></thead>
+            <tbody>
+            @foreach (var item in _finished)
+            {
+                <tr @key="item.Id">
+                    <td><button type="button" class="button-light button-small" @onclick="() => ToggleComposition(item.Id)">@(item.Expanded ? "Скрыть состав" : "Показать состав")</button></td>
+                    <td>@item.ProjectName</td><td>@(string.IsNullOrWhiteSpace(item.Designation) ? "—" : item.Designation)</td><td>@item.TypeName</td><td>@(string.IsNullOrWhiteSpace(item.ModelName) ? "—" : item.ModelName)</td><td class="serial-cell">@item.SerialNumber</td>
+                    <td><button type="button" class="button-danger button-small" @onclick="() => Unregister(item.Id)">Убрать из реестра</button></td>
+                </tr>
+                @if (item.Expanded)
+                {
+                    <tr class="finished-composition-container"><td colspan="7">
+                        @if (item.Lines.Count == 0) { <span class="muted">Состав не сформирован.</span> }
+                        else
+                        {
+                            <table class="composition-table finished-composition-table">
+                                <thead><tr><th>Обозначение</th><th>Тип ПКИ</th><th>Модель</th><th>Производитель</th><th>Страна</th><th>Кол-во</th><th>Серийный номер</th><th>Примечание</th></tr></thead>
+                                <tbody>
+                                @foreach (var line in item.Lines)
+                                {
+                                    <tr @key="line.RowKey" class="finished-tree-row depth-@Math.Min(line.Depth, 8)">
+                                        <td><div class="finished-tree-label" style="--tree-depth:@(line.Depth)">@line.Designation</div></td><td>@line.TypeName</td><td>@line.ModelName</td><td>@line.ManufacturerName</td><td>@line.CountryName</td><td>@line.Quantity</td><td class="serial-cell">@line.SerialNumber</td><td>@line.Note</td>
+                                    </tr>
+                                }
+                                </tbody>
+                            </table>
+                        }
+                    </td></tr>
+                }
+            }
+            </tbody>
+        </table></div>
+    }
+</section>
+
+@code {
+    private readonly Guid _syncOrigin = Guid.NewGuid();
+    private bool _syncRefreshing;
+    private bool _syncRefreshPending;
+    private void OnLiveSyncChanged(LiveSyncService.Change change)
+    {
+        if (change.Origin == _syncOrigin || !(change.Topic is LiveSyncService.FinishedProducts or LiveSyncService.Items or LiveSyncService.Composition or LiveSyncService.Projects or LiveSyncService.Directories)) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (_syncRefreshing) { _syncRefreshPending = true; return; }
+            _syncRefreshing = true;
+            try { var scrollState = await JS.InvokeAsync<string>("pkiFeedback.captureScrollState");
+            var expanded = _finished.Where(x => x.Expanded).Select(x => x.Id).ToHashSet();
+            await using (var db = await DbFactory.CreateDbContextAsync())
+                _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+            await LoadAll();
+            foreach (var item in _finished.Where(x => expanded.Contains(x.Id)))
+            {
+                await using var db = await DbFactory.CreateDbContextAsync();
+                item.Lines = await ReadComposition(db, item.Id, 0, new HashSet<Guid>());
+                item.Expanded = true;
+            }
+            await JS.InvokeVoidAsync("pkiFeedback.restoreScrollState", scrollState); }
+            catch { /* Live refresh failures must not interrupt the active user workflow. */ }
+            finally
+            {
+                _syncRefreshing = false;
+                StateHasChanged();
+                if (_syncRefreshPending)
+                {
+                    _syncRefreshPending = false;
+                    OnLiveSyncChanged(new LiveSyncService.Change(change.Topic, Guid.Empty, DateTimeOffset.UtcNow));
+                }
+            }
+        });
+    }
+
+    private class ItemRow
+    {
+        public Guid Id { get; set; }
+        public Guid ProjectId { get; set; }
+        public string ProjectName { get; set; } = "";
+        public string Designation { get; set; } = "";
+        public string TypeName { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string SerialNumber { get; set; } = "";
+    }
+    private sealed class FinishedRow : ItemRow
+    {
+        public bool Expanded { get; set; }
+        public List<CompositionLine> Lines { get; set; } = [];
+    }
+    private sealed class CompositionLine
+    {
+        public Guid RowKey { get; set; }
+        public int Depth { get; set; }
+        public string Designation { get; set; } = "";
+        public string TypeName { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string ManufacturerName { get; set; } = "";
+        public string CountryName { get; set; } = "";
+        public int Quantity { get; set; }
+        public string SerialNumber { get; set; } = "";
+        public string Note { get; set; } = "";
+    }
+
+    private List<Project> _projects = [];
+    private List<ItemRow> _candidates = [];
+    private List<FinishedRow> _finished = [];
+    private string _candidateSearch = "";
+    private string _selectedProject = "";
+    private bool _candidateLimitReached;
+    private bool _loading = true;
+    private string? _error;
+    private string? _message;
+
+    protected override async Task OnInitializedAsync()
+    {
+        LiveSync.Changed += OnLiveSyncChanged;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+        _selectedProject = "";
+        _loading = false;
+    }
+
+    private async Task LoadAll()
+    {
+        _loading = true;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            if (!Guid.TryParse(_selectedProject, out var selectedProjectId)) { _finished.Clear(); _candidates.Clear(); return; }
+            _finished = await (from fp in db.FinishedProducts.AsNoTracking()
+                join i in db.Items.AsNoTracking() on fp.ItemId equals i.Id
+                join p in db.Projects.AsNoTracking() on i.ProjectId equals p.Id
+                join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                where i.ProjectId == selectedProjectId
+                orderby p.Name, i.SerialNumber
+                select new FinishedRow { Id = i.Id, ProjectId = i.ProjectId, ProjectName = p.Name, Designation = i.Designation, TypeName = pt.Name, ModelName = pm.Name, SerialNumber = i.SerialNumber }).ToListAsync();
+            await LoadCandidates();
+        }
+        catch (Exception ex) { _error = "Не удалось загрузить готовую продукцию: " + ex.GetBaseException().Message; }
+        finally { _loading = false; }
+    }
+
+    private async Task ProjectChanged() { _candidateSearch = ""; await LoadAll(); }
+
+    private async Task LoadCandidates()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var query = from i in db.Items.AsNoTracking()
+            join p in db.Projects.AsNoTracking() on i.ProjectId equals p.Id
+            join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+            join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+            where !db.FinishedProducts.Any(fp => fp.ItemId == i.Id)
+                && !db.CompositionPositions.Any(cp => cp.ChildItemId == i.Id)
+            select new ItemRow { Id = i.Id, ProjectId = i.ProjectId, ProjectName = p.Name, Designation = i.Designation, TypeName = pt.Name, ModelName = pm.Name, SerialNumber = i.SerialNumber };
+        if (!Guid.TryParse(_selectedProject, out var projectId)) { _candidates.Clear(); return; }
+        query = query.Where(x => x.ProjectId == projectId);
+        if (!string.IsNullOrWhiteSpace(_candidateSearch))
+        {
+            var term = _candidateSearch.Trim().ToLower();
+            query = query.Where(x => x.Designation.ToLower().Contains(term) || x.TypeName.ToLower().Contains(term) || x.ModelName.ToLower().Contains(term) || x.SerialNumber.ToLower().Contains(term));
+        }
+        var rows = await query.OrderBy(x => x.ProjectName).ThenBy(x => x.SerialNumber).Take(101).ToListAsync();
+        _candidateLimitReached = rows.Count > 100;
+        _candidates = rows.Take(100).ToList();
+    }
+
+    private async Task Register(Guid itemId)
+    {
+        _error = null; _message = null;
+        if (!Guid.TryParse(_selectedProject, out var projectId)) { _error = "Сначала выберите проект."; return; }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        if (!await db.Items.AnyAsync(x => x.Id == itemId && x.ProjectId == projectId) || await db.CompositionPositions.AnyAsync(x => x.ChildItemId == itemId)) { _error = "Регистрировать можно только корневое изделие выбранного проекта."; return; }
+        if (await db.FinishedProducts.AnyAsync(x => x.ItemId == itemId))
+        { _error = "Это изделие уже зарегистрировано как готовая продукция."; return; }
+        db.FinishedProducts.Add(new FinishedProduct { Id = Guid.NewGuid(), ItemId = itemId });
+        try
+        {
+            await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.FinishedProducts, _syncOrigin);
+            _message = "Изделие добавлено в реестр готовой продукции.";
+            await LoadAll();
+        }
+        catch (DbUpdateException ex)
+        {
+            _error = ex.GetBaseException().Message.Contains("unique", StringComparison.OrdinalIgnoreCase)
+                ? "Это изделие уже зарегистрировано как готовая продукция."
+                : "Не удалось зарегистрировать изделие: " + ex.GetBaseException().Message;
+        }
+    }
+
+    private async Task Unregister(Guid itemId)
+    {
+        _error = null; _message = null;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var entry = await db.FinishedProducts.FirstOrDefaultAsync(x => x.ItemId == itemId);
+        if (entry is null) return;
+        db.FinishedProducts.Remove(entry);
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.FinishedProducts, _syncOrigin);
+        _message = "Запись удалена из реестра готовой продукции. Само изделие осталось в едином реестре.";
+        await LoadAll();
+    }
+
+    private async Task ExpandAll()
+    {
+        foreach (var item in _finished)
+        {
+            if (item.Expanded) continue;
+            await using var db = await DbFactory.CreateDbContextAsync();
+            item.Lines = await ReadComposition(db, item.Id, 0, new HashSet<Guid>()); item.Expanded = true;
+        }
+    }
+    private void CollapseAll() { foreach (var item in _finished) { item.Expanded = false; item.Lines.Clear(); } }
+
+    private async Task ToggleComposition(Guid itemId)
+    {
+        var item = _finished.FirstOrDefault(x => x.Id == itemId);
+        if (item is null) return;
+        if (item.Expanded) { item.Expanded = false; return; }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        item.Lines = await ReadComposition(db, itemId, 0, new HashSet<Guid>());
+        item.Expanded = true;
+    }
+
+    private static async Task<List<CompositionLine>> ReadComposition(PkiDbContext db, Guid parentId, int depth, HashSet<Guid> visited)
+    {
+        var result = new List<CompositionLine>();
+        if (!visited.Add(parentId)) return result;
+        var positions = await db.CompositionPositions.AsNoTracking().Where(x => x.ParentItemId == parentId)
+            .OrderBy(x => x.PositionOrder).ThenBy(x => x.Id).ToListAsync();
+        foreach (var pos in positions)
+        {
+            CompositionLine line;
+            if (pos.ChildItemId is Guid childId)
+            {
+                line = await (from i in db.Items.AsNoTracking()
+                    join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                    join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                    join m0 in db.Manufacturers.AsNoTracking() on pm.ManufacturerId equals m0.Id into mg
+                    from m in mg.DefaultIfEmpty()
+                    join c0 in db.Countries.AsNoTracking() on pm.CountryId equals c0.Id into cg
+                    from c in cg.DefaultIfEmpty()
+                    where i.Id == childId
+                    select new CompositionLine { RowKey = pos.Id, Designation = i.Designation, TypeName = pt.Name, ModelName = pm.Name, ManufacturerName = m == null ? "" : m.Name, CountryName = c == null ? "" : c.Name, SerialNumber = i.SerialNumber }).FirstOrDefaultAsync() ?? new CompositionLine { RowKey = pos.Id };
+            }
+            else
+            {
+                line = new CompositionLine { RowKey = pos.Id, Designation = pos.DesignationSnapshot ?? "", TypeName = pos.TypeSnapshot ?? "", ModelName = pos.ModelSnapshot ?? "", ManufacturerName = pos.ManufacturerSnapshot ?? "", CountryName = pos.CountrySnapshot ?? "", SerialNumber = pos.SerialSnapshot ?? "" };
+            }
+            line.Depth = depth; line.Quantity = pos.Quantity; line.Note = pos.Note ?? "";
+            result.Add(line);
+            if (pos.ChildItemId is Guid nestedId)
+                result.AddRange(await ReadComposition(db, nestedId, depth + 1, visited));
+        }
+        visited.Remove(parentId);
+        return result;
+    }
+    public void Dispose() => LiveSync.Changed -= OnLiveSyncChanged;
+
+}

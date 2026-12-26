@@ -1,0 +1,902 @@
+@page "/composition"
+@implements IDisposable
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject LiveSyncService LiveSync
+@inject IJSRuntime JS
+@inject CompositionClipboard Clipboard
+
+<PageTitle>PKI.Inventory — Комплектование</PageTitle>
+<div class="composition-page" @onkeydown:window="HandleWindowKeyDown">
+<div class="page-heading">
+    <div><h1>Комплектование составных изделий</h1><p class="lead">Плановые позиции и привязка физических ПКИ из единого реестра.</p></div>
+</div>
+
+<div class="panel composition-toolbar">
+    <label>Проект
+        <select @bind="_projectId" @bind:after="LoadParents">
+            @foreach (var project in _projects) { <option value="@project.Id">@project.Name</option> }
+        </select>
+    </label>
+    <label>Тип ПКИ
+        <select @bind="_typeId" @bind:after="LoadParents">
+            @foreach (var type in _parentTypes) { <option value="@type.Id">@type.Name (уровень @type.Level)</option> }
+        </select>
+    </label>
+    <div class="composition-summary">
+        <span>Изделий: <strong>@_parents.Count</strong></span>
+        <span class="summary-ready">Готово: <strong>@ReadyCount</strong></span>
+        <span class="summary-not-ready">Не готово: <strong>@NotReadyCount</strong></span>
+    </div>
+    <div class="composition-clipboard">Буфер: <strong>@Clipboard.Rows.Count</strong>
+        <button type="button" class="button-light button-small" disabled="@(Clipboard.Rows.Count == 0)" @onclick="ClearClipboard">Очистить</button>
+    </div>
+</div>
+
+@if (_error is not null) { <div class="notice notice-error notice-direct-toast">@_error</div> }
+@if (_message is not null) { <div class="notice notice-success notice-direct-toast">@_message</div> }
+@if (_loading) { <div class="panel">Загрузка комплектования…</div> }
+else if (_types.Count == 0) { <div class="panel empty-state">Справочник типов ПКИ пуст. Сначала добавьте типы в разделе «Справочники».</div> }
+else if (_parentTypes.Count == 0) { <div class="panel empty-state">Нет типов ПКИ выше первого уровня. Добавьте тип более высокого уровня в разделе «Справочники».</div> }
+else if (_parents.Count == 0) { <div class="panel empty-state"><strong>Нет изделий выбранного типа в проекте</strong><p>Создайте изделия в едином реестре ПКИ, затем вернитесь сюда.</p></div> }
+else if (_selectedType?.Level == _minimumLevel) { <div class="panel empty-state"><strong>Для этого типа нельзя создать собственный состав</strong><p>Изделия минимального уровня могут входить в состав других изделий. Выберите тип более высокого уровня.</p></div> }
+else
+{
+    @foreach (var parent in _parents)
+    {
+        <section class="panel composition-parent" @key="parent.Id">
+            <header class="composition-parent-header">
+                <div><h2 class="composition-parent-serial">@parent.SerialNumber</h2><div class="muted">@parent.TypeName · @parent.Designation · @parent.ModelName · <strong class="composition-status @(parent.IsReady ? "status-ready" : "status-not-ready")">@(parent.IsReady ? "ГОТОВ" : "НЕ ГОТОВ")</strong></div></div>
+                <div class="composition-header-actions">
+                    <button type="button" class="button-light button-small" @onclick="() => AddPosition(parent.Id)">＋ Добавить позицию</button>
+                    <button type="button" class="button-light button-small" disabled="@(!parent.Positions.Any(x => _selectedRows.Contains(x.Id)))" @onclick="() => CopySelected(parent)" data-keep-selection>Копировать выбранные</button>
+                    <button type="button" class="button-danger button-small" disabled="@(!parent.Positions.Any(x => _selectedRows.Contains(x.Id)))" @onclick="() => OpenBulkDeletePositions(parent.Id)" data-keep-selection>Удалить выбранные (@(parent.Positions.Count(x => _selectedRows.Contains(x.Id))))</button>
+                    <button type="button" class="button-light button-small" disabled="@(Clipboard.Rows.Count == 0)" @onclick="() => PasteClipboard(parent)" data-keep-selection>Вставить</button>
+                </div>
+            </header>
+            @if (parent.Positions.Count == 0)
+            {
+                <div class="empty-state composition-empty">Состав ещё не сформирован. Добавьте первую плановую позицию.</div>
+            }
+            else
+            {
+                <div class="table-scroll" data-live-scroll="composition-@parent.Id">
+                    <table class="composition-table">
+                        <thead><tr><th class="composition-expand-column"></th><th>Обозначение</th><th>Тип ПКИ</th><th>Модель</th><th>Производитель</th><th>Страна</th><th>Кол-во</th><th>Серийный номер</th><th>Примечание</th></tr></thead>
+                        <tbody>
+                        @foreach (var row in parent.Positions)
+                        {
+                            <tr @key="row.Id" class="@((row.ChildItemId is not null ? "composition-linked " : "") + (_selectedRows.Contains(row.Id) ? "composition-selected " : "") + (_dropTargetPosition == row.Id ? "composition-drop-target" : ""))" @onclick="e => SelectRow(parent, row, e)"
+                                @oncontextmenu="e => OpenContextMenu(row, e)" @oncontextmenu:preventDefault="true"
+                                @ondragover:preventDefault="true" @ondragenter="() => SetDropTarget(parent.Id, row.Id)" @ondrop="() => DropOn(parent.Id, row.Id)">
+                                <td class="composition-expand-cell composition-drag-handle" draggable="true" title="Перетащить строку" @ondragstart="() => StartDrag(parent.Id, row.Id)" @ondragend="EndDrag" aria-label="Перетащить строку"></td>
+                                <td><div class="composition-designation-cell">
+                                    @if (row.HasNestedComposition) { <button type="button" class="composition-open-nested" title="@(row.NestedExpanded ? "Скрыть состав" : "Открыть состав")" @onclick="() => ToggleNested(row)" @onclick:stopPropagation="true">@(row.NestedExpanded ? "▾" : "▸")</button> }
+                                    <textarea data-live-edit-key="position-@row.Id-designation" class="composition-cell-input composition-text-cell" rows="1" value="@row.Designation" readonly="@(row.ChildItemId is not null)" @onchange='e => SetField(row, "designation", e.Value?.ToString())' @onclick:stopPropagation="true"></textarea>
+                                </div></td>
+                                <td><textarea data-live-edit-key="position-@row.Id-type" class="composition-cell-input composition-text-cell" rows="1" value="@row.TypeName" readonly="@(row.ChildItemId is not null)" @onchange='e => SetField(row, "type", e.Value?.ToString())' @onclick:stopPropagation="true"></textarea></td>
+                                <td><textarea data-live-edit-key="position-@row.Id-model" class="composition-cell-input composition-text-cell" rows="1" value="@row.ModelName" readonly="@(row.ChildItemId is not null)" @onchange='e => SetField(row, "model", e.Value?.ToString())' @onclick:stopPropagation="true"></textarea></td>
+                                <td><textarea data-live-edit-key="position-@row.Id-manufacturer" class="composition-cell-input composition-text-cell" rows="1" value="@row.ManufacturerName" readonly="@(row.ChildItemId is not null)" @onchange='e => SetField(row, "manufacturer", e.Value?.ToString())' @onclick:stopPropagation="true"></textarea></td>
+                                <td><textarea data-live-edit-key="position-@row.Id-country" class="composition-cell-input composition-text-cell" rows="1" value="@row.CountryName" readonly="@(row.ChildItemId is not null)" @onchange='e => SetField(row, "country", e.Value?.ToString())' @onclick:stopPropagation="true"></textarea></td>
+                                <td><input data-live-edit-key="position-@row.Id-quantity" class="composition-quantity" type="number" min="1" value="@row.Quantity" @onchange="e => ChangeQuantity(row, e.Value?.ToString())" @onclick:stopPropagation="true" /></td>
+                                <td>
+                                    <div class="composition-serial-cell">
+                                        <input data-live-edit-key="position-@row.Id-serial" class="composition-cell-input serial-cell @(row.ChildItemId is not null ? "serial-linked" : row.LinkMode ? "serial-link-on" : "serial-link-off")" @ref="row.SerialElement" data-position-id="@row.Id" value="@row.SerialInput" placeholder="Серийный номер" @oninput="e => OnSerialChanged(row, e)" @onkeydown="e => SerialKeyDown(e, row)" @onclick="e => RememberPointer(e)" @onclick:stopPropagation="true" />
+                                    </div>
+                                </td>
+                                <td><textarea data-live-edit-key="position-@row.Id-note" class="composition-cell-input composition-text-cell" rows="1" value="@row.Note" @onchange="e => ChangeNote(row, e.Value?.ToString())" @onclick:stopPropagation="true"></textarea></td>
+                            </tr>
+                            @if (row.NestedExpanded)
+                            {
+                                @foreach (var line in row.NestedLines)
+                                {
+                                    <tr class="nested-composition-row" @key="line.RowKey">
+                                        <td class="nested-readonly-handle"></td>
+                                        <td class="nested-readonly-cell"><div style="padding-left:@(line.Depth * 18)px">@line.Designation</div></td>
+                                        <td class="nested-readonly-cell">@line.TypeName</td>
+                                        <td class="nested-readonly-cell">@line.ModelName</td>
+                                        <td class="nested-readonly-cell">@line.ManufacturerName</td>
+                                        <td class="nested-readonly-cell">@line.CountryName</td>
+                                        <td class="nested-readonly-cell nested-quantity">@line.Quantity</td>
+                                        <td class="nested-readonly-cell nested-serial">@line.SerialNumber</td>
+                                        <td class="nested-readonly-cell">@line.Note</td>
+                                    </tr>
+                                }
+                            }
+                        }
+                        <tr class="composition-drop-end @( _dropAtEndParent == parent.Id ? "composition-drop-end-active" : "")"
+                            @ondragover:preventDefault="true" @ondragenter="() => SetDropAtEnd(parent.Id)" @ondrop="() => DropAtEnd(parent.Id)">
+                            <td colspan="9" aria-label="Конец состава"></td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+    }
+    @if (_bulkDeletePositionsOpen)
+    {
+        <div class="modal-backdrop" @onclick="CancelBulkDeletePositions">
+            <section class="modal-card compact-modal" @onclick:stopPropagation="true">
+                <header class="modal-header"><div><h2>Удалить выбранные позиции?</h2><p>Будет удалено плановых позиций: <strong>@_bulkDeletePositionIds.Count</strong>.</p></div><button type="button" class="icon-button" title="Закрыть" @onclick="CancelBulkDeletePositions">×</button></header>
+                <p>Физические ПКИ, привязанные к этим позициям, останутся в Едином реестре.</p>
+                @if (_bulkDeletePositionsError is not null) { <div class="notice notice-error">@_bulkDeletePositionsError</div> }
+                <footer class="modal-footer"><button type="button" class="button-light" @onclick="CancelBulkDeletePositions" disabled="@_bulkDeletePositionsSaving">Отмена</button><button type="button" class="button-danger" @onclick="ConfirmBulkDeletePositions" disabled="@_bulkDeletePositionsSaving">@(_bulkDeletePositionsSaving ? "Удаление…" : "Подтвердить удаление")</button></footer>
+            </section>
+        </div>
+    }
+
+    @if (_contextRow is not null || _matchPositionId is not null)
+    {
+        <div class="composition-menu-dismiss" @onclick="CloseFloatingMenus"></div>
+    }
+    @if (_contextRow is not null)
+    {
+        <div class="composition-floating-menu" style="left:@(_contextX)px;top:@(_contextY)px" @onclick:stopPropagation="true">
+            <button type="button" disabled="@(_contextRow.ChildItemId is not null)" @onclick="() => ContextToggleLink(_contextRow)">Связь: @( _contextRow.LinkMode ? "ВКЛ" : "ВЫКЛ")</button>
+            @if (_contextRow.ChildItemId is not null) { <button type="button" @onclick="() => ContextDetach(_contextRow)">Отвязать физическое изделие</button> }
+            <button type="button" @onclick="() => ContextCopy(_contextRow)">Копировать позицию</button>
+            <button type="button" disabled="@(Clipboard.Rows.Count == 0)" @onclick="() => ContextPaste(_contextParentId)">Вставить из буфера</button>
+            <button type="button" class="danger" @onclick="() => ContextDelete(_contextRow)">Удалить позицию</button>
+        </div>
+    }
+    @if (_matchPositionId is not null && _serialMatches.Count > 1)
+    {
+        <div class="composition-floating-menu composition-match-menu" style="left:@(_matchX)px;top:@(_matchY)px">
+            <strong>Найдено несколько изделий. Выберите нужное:</strong>
+            @foreach (var match in _serialMatches)
+            {
+                <button type="button" @onclick="() => ChooseSerialMatch(match)"><b>@match.SerialNumber</b><span>@match.Designation · @match.TypeName · @match.ModelName · @match.ManufacturerName · @match.CountryName</span></button>
+            }
+            <button type="button" class="menu-cancel" @onclick="CancelMatchMenu">Отмена</button>
+        </div>
+    }
+}
+
+</div>
+
+@code {
+    private readonly Guid _syncOrigin = Guid.NewGuid();
+    private bool _syncRefreshing;
+    private bool _syncRefreshPending;
+    private void OnLiveSyncChanged(LiveSyncService.Change change)
+    {
+        if (change.Origin == _syncOrigin || !(change.Topic is LiveSyncService.Composition or LiveSyncService.Items or LiveSyncService.Directories or LiveSyncService.Projects)) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (_syncRefreshing) { _syncRefreshPending = true; return; }
+            _syncRefreshing = true;
+            try { var scrollState = await JS.InvokeAsync<string>("pkiFeedback.captureScrollState");
+            var expanded = _parents.SelectMany(x => x.Positions).Where(x => x.NestedExpanded && x.ChildItemId.HasValue).ToDictionary(x => x.Id, x => x.ChildItemId!.Value);
+            var selectedProject = _projectId; var selectedType = _typeId;
+            await using (var db = await DbFactory.CreateDbContextAsync())
+            {
+                _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+                _types = await db.PkiTypes.AsNoTracking().OrderBy(x => x.Level).ThenBy(x => x.Name).ToListAsync();
+            }
+            _minimumLevel = _types.Count == 0 ? 0 : _types.Min(x => x.Level);
+            _projectId = _projects.Any(x => x.Id == selectedProject) ? selectedProject : (_projects.FirstOrDefault()?.Id ?? Guid.Empty);
+            _typeId = _types.Any(x => x.Id == selectedType) ? selectedType : (_types.Where(x => x.Level > _minimumLevel).OrderBy(x => x.Level).FirstOrDefault()?.Id ?? Guid.Empty);
+            await LoadParents();
+            foreach (var row in _parents.SelectMany(x => x.Positions))
+                if (expanded.TryGetValue(row.Id, out var childId) && row.ChildItemId == childId)
+                {
+                    await using var db = await DbFactory.CreateDbContextAsync();
+                    row.NestedLines = await ReadNestedLines(db, childId, 0, new HashSet<Guid>());
+                    row.NestedExpanded = true;
+                }
+            await JS.InvokeVoidAsync("pkiFeedback.restoreScrollState", scrollState); }
+            catch { /* Live refresh failures must not interrupt the active user workflow. */ }
+            finally
+            {
+                _syncRefreshing = false;
+                StateHasChanged();
+                if (_syncRefreshPending)
+                {
+                    _syncRefreshPending = false;
+                    OnLiveSyncChanged(new LiveSyncService.Change(change.Topic, Guid.Empty, DateTimeOffset.UtcNow));
+                }
+            }
+        });
+    }
+
+    private sealed class ParentView
+    {
+        public Guid Id { get; set; }
+        public string Designation { get; set; } = "";
+        public string TypeName { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string SerialNumber { get; set; } = "";
+        public List<PositionView> Positions { get; set; } = [];
+        public bool IsReady => Positions.Count == 0 || (Positions.Any(x => x.LinkMode) && Positions.Where(x => x.LinkMode).All(x => x.ChildItemId is not null));
+    }
+    private sealed class PositionView
+    {
+        public Guid Id { get; set; }
+        public Guid ParentItemId { get; set; }
+        public Guid? ChildItemId { get; set; }
+        public string Designation { get; set; } = "";
+        public string TypeName { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string ManufacturerName { get; set; } = "";
+        public string CountryName { get; set; } = "";
+        public string SerialInput { get; set; } = "";
+        public string PersistedSerial { get; set; } = "";
+        public int Quantity { get; set; } = 1;
+        public string Note { get; set; } = "";
+        public int PositionOrder { get; set; }
+        public bool LinkMode { get; set; } = true;
+        public bool NestedExpanded { get; set; }
+        public bool HasNestedComposition { get; set; }
+        public List<NestedLine> NestedLines { get; set; } = [];
+        public ElementReference SerialElement { get; set; }
+    }
+    private sealed class NestedLine
+    {
+        public int Depth { get; set; }
+        public string Designation { get; set; } = "";
+        public string TypeName { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string ManufacturerName { get; set; } = "";
+        public string CountryName { get; set; } = "";
+        public string SerialNumber { get; set; } = "";
+        public int Quantity { get; set; }
+        public Guid RowKey { get; set; }
+        public string Note { get; set; } = "";
+    }
+    private sealed class ItemInfo
+    {
+        public Guid Id { get; set; }
+        public Guid ProjectId { get; set; }
+        public Guid TypeId { get; set; }
+        public int Level { get; set; }
+        public string TypeName { get; set; } = "";
+        public string Designation { get; set; } = "";
+        public string ModelName { get; set; } = "";
+        public string ManufacturerName { get; set; } = "";
+        public string CountryName { get; set; } = "";
+        public string SerialNumber { get; set; } = "";
+    }
+
+    private List<Project> _projects = [];
+    private List<PkiType> _types = [];
+    private List<ParentView> _parents = [];
+    private Guid _projectId;
+    private Guid _typeId;
+    private int _minimumLevel;
+    private bool _loading = true;
+    private string? _error;
+    private string? _message;
+    private Guid? _pendingFocusPositionId;
+    private string? _pendingSpeechTypeName;
+    private Guid? _dragParent;
+    private Guid? _dragPosition;
+    private Guid? _dropTargetPosition;
+    private Guid? _dropAtEndParent;
+    private PositionView? _contextRow;
+    private Guid? _contextParentId;
+    private double _contextX;
+    private double _contextY;
+    private Guid? _matchPositionId;
+    private double _matchX;
+    private double _matchY;
+    private List<ItemInfo> _serialMatches = [];
+    private List<PkiType> _parentTypes => _types.Where(x => x.Level > _minimumLevel).OrderBy(x => x.Level).ThenBy(x => x.Name).ToList();
+    private readonly HashSet<Guid> _selectedRows = [];
+    private Guid? _lastSelectedRow;
+    private Guid? _selectionParentId;
+    private bool _bulkDeletePositionsOpen;
+    private bool _bulkDeletePositionsSaving;
+    private Guid? _bulkDeleteParentId;
+    private List<Guid> _bulkDeletePositionIds = [];
+    private string? _bulkDeletePositionsError;
+    private PkiType? _selectedType => _types.FirstOrDefault(x => x.Id == _typeId);
+    private int ReadyCount => _parents.Count(x => x.IsReady);
+    private int NotReadyCount => _parents.Count - ReadyCount;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender && !_mainSelectionAttached)
+        {
+            _selectionDotNetRef = DotNetObjectReference.Create(this);
+            try { await JS.InvokeVoidAsync("pkiFeedback.attachMainSelectionClear", _selectionDotNetRef); _mainSelectionAttached = true; }
+            catch { /* Selection clearing remains available through Escape if JS is unavailable. */ }
+            try { var viewport = await JS.InvokeAsync<double[]>("pkiFeedback.getViewportSize"); if (viewport.Length >= 2) { _viewportWidth = viewport[0]; _viewportHeight = viewport[1]; } } catch { }
+        }
+        if (_pendingFocusPositionId is not Guid targetId) return;
+
+        // Consume the request before JS interop so a subsequent render cannot repeat it.
+        _pendingFocusPositionId = null;
+        var typeName = _pendingSpeechTypeName;
+        _pendingSpeechTypeName = null;
+        var target = _parents.SelectMany(x => x.Positions)
+            .FirstOrDefault(x => x.Id == targetId && x.LinkMode && x.ChildItemId is null);
+        if (target is null) return;
+
+        var focused = false;
+        try { focused = await JS.InvokeAsync<bool>("pkiFeedback.focusSerialInput", targetId.ToString()); }
+        catch { /* Fall back to Blazor's ElementReference if the helper is unavailable. */ }
+        if (!focused)
+        {
+            try { await target.SerialElement.FocusAsync(); }
+            catch { /* A focus failure must not interrupt the composition workflow or TTS. */ }
+        }
+
+        if (!string.IsNullOrWhiteSpace(typeName))
+        {
+            try { await JS.InvokeVoidAsync("pkiFeedback.speakType", typeName); }
+            catch { /* TTS is optional; unavailable browser speech must not interrupt work. */ }
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        LiveSync.Changed += OnLiveSyncChanged;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+        _types = await db.PkiTypes.AsNoTracking().OrderBy(x => x.Level).ThenBy(x => x.Name).ToListAsync();
+        _minimumLevel = _types.Count == 0 ? 0 : _types.Min(x => x.Level);
+        _projectId = _projects.FirstOrDefault()?.Id ?? Guid.Empty;
+        _typeId = _types.Where(x => x.Level > _minimumLevel).OrderBy(x => x.Level).ThenBy(x => x.Name).FirstOrDefault()?.Id ?? Guid.Empty;
+        await LoadParents();
+    }
+
+    private async Task LoadParents()
+    {
+        _loading = true; _error = null;
+        try
+        {
+            if (_projectId == Guid.Empty || _typeId == Guid.Empty) { _parents.Clear(); return; }
+            await using var db = await DbFactory.CreateDbContextAsync();
+            var items = await (from i in db.Items.AsNoTracking()
+                join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                where i.ProjectId == _projectId && pt.Id == _typeId
+                orderby i.SerialNumber
+                select new ItemInfo { Id = i.Id, ProjectId = i.ProjectId, TypeId = pt.Id, Level = pt.Level, TypeName = pt.Name, Designation = i.Designation, ModelName = pm.Name, SerialNumber = i.SerialNumber }).ToListAsync();
+            var itemIds = items.Select(x => x.Id).ToArray();
+            var positions = await db.CompositionPositions.AsNoTracking().Where(x => itemIds.Contains(x.ParentItemId))
+                .OrderBy(x => x.ParentItemId).ThenBy(x => x.PositionOrder).ThenBy(x => x.Id).ToListAsync();
+            var childIds = positions.Where(x => x.ChildItemId.HasValue).Select(x => x.ChildItemId!.Value).Distinct().ToArray();
+            var children = await (from i in db.Items.AsNoTracking()
+                join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                join m0 in db.Manufacturers.AsNoTracking() on pm.ManufacturerId equals m0.Id into mg
+                from m in mg.DefaultIfEmpty()
+                join c0 in db.Countries.AsNoTracking() on pm.CountryId equals c0.Id into cg
+                from c in cg.DefaultIfEmpty()
+                where childIds.Contains(i.Id)
+                select new ItemInfo { Id = i.Id, ProjectId = i.ProjectId, TypeId = pt.Id, Level = pt.Level, TypeName = pt.Name, Designation = i.Designation, ModelName = pm.Name, ManufacturerName = m == null ? "" : m.Name, CountryName = c == null ? "" : c.Name, SerialNumber = i.SerialNumber }).ToListAsync();
+            var childMap = children.ToDictionary(x => x.Id);
+            var childrenWithComposition = await db.CompositionPositions.AsNoTracking().Where(x => childIds.Contains(x.ParentItemId)).Select(x => x.ParentItemId).Distinct().ToListAsync();
+            var nestedParentIds = childrenWithComposition.ToHashSet();
+            _parents = items.Select(item => new ParentView
+            {
+                Id = item.Id, Designation = item.Designation, TypeName = item.TypeName, ModelName = item.ModelName, SerialNumber = item.SerialNumber,
+                Positions = positions.Where(x => x.ParentItemId == item.Id).Select(pos =>
+                {
+                    var child = pos.ChildItemId is Guid childId && childMap.TryGetValue(childId, out var found) ? found : null;
+                    return new PositionView { Id = pos.Id, ParentItemId = pos.ParentItemId, ChildItemId = pos.ChildItemId,
+                        Designation = child?.Designation ?? pos.DesignationSnapshot ?? "", TypeName = child?.TypeName ?? pos.TypeSnapshot ?? "",
+                        ModelName = child?.ModelName ?? pos.ModelSnapshot ?? "", ManufacturerName = child?.ManufacturerName ?? pos.ManufacturerSnapshot ?? "",
+                        CountryName = child?.CountryName ?? pos.CountrySnapshot ?? "", SerialInput = child?.SerialNumber ?? pos.SerialSnapshot ?? "", PersistedSerial = child?.SerialNumber ?? pos.SerialSnapshot ?? "",
+                        HasNestedComposition = child is not null && nestedParentIds.Contains(child.Id), Quantity = pos.Quantity, Note = pos.Note ?? "", PositionOrder = pos.PositionOrder, LinkMode = pos.LinkMode };
+                }).ToList()
+            }).ToList();
+            var availableIds = _parents.SelectMany(x => x.Positions).Select(x => x.Id).ToHashSet();
+            _selectedRows.RemoveWhere(id => !availableIds.Contains(id));
+            if (_lastSelectedRow is Guid last && !availableIds.Contains(last)) _lastSelectedRow = null;
+            if (_selectedRows.Count == 0) _selectionParentId = null;
+        }
+        catch (Exception ex) { ShowError("Не удалось загрузить комплектование: " + ex.GetBaseException().Message); }
+        finally { _loading = false; }
+    }
+
+    private void ClearSelection() { _selectedRows.Clear(); _lastSelectedRow = null; _selectionParentId = null; }
+    [JSInvokable]
+    public Task ClearSelectionFromMain() => InvokeAsync(() => { ClearSelection(); StateHasChanged(); });
+    private DotNetObjectReference<Composition>? _selectionDotNetRef;
+    private bool _mainSelectionAttached;
+    private void HandleWindowKeyDown(KeyboardEventArgs e) { if (e.Key == "Escape") ClearSelection(); }
+
+    private void SelectRow(ParentView parent, PositionView row, MouseEventArgs e)
+    {
+        if (_selectionParentId is Guid selectedParent && selectedParent != parent.Id)
+        {
+            _selectedRows.Clear();
+            _lastSelectedRow = null;
+        }
+        _selectionParentId = parent.Id;
+        if (e.ShiftKey && _lastSelectedRow is Guid last)
+        {
+            var start = parent.Positions.FindIndex(x => x.Id == last);
+            var end = parent.Positions.FindIndex(x => x.Id == row.Id);
+            if (start >= 0 && end >= 0)
+            {
+                if (!e.CtrlKey) _selectedRows.Clear();
+                for (var i = Math.Min(start, end); i <= Math.Max(start, end); i++) _selectedRows.Add(parent.Positions[i].Id);
+            }
+        }
+        else if (e.CtrlKey)
+        {
+            if (!_selectedRows.Add(row.Id)) _selectedRows.Remove(row.Id);
+            _lastSelectedRow = row.Id;
+        }
+        else
+        {
+            _selectedRows.Clear(); _selectedRows.Add(row.Id); _lastSelectedRow = row.Id;
+        }
+    }
+
+    private void CopySelected(ParentView parent)
+    {
+        var rows = parent.Positions.Where(x => _selectedRows.Contains(x.Id)).Select(x => new CompositionClipboardRow
+        {
+            Designation = x.Designation, TypeName = string.IsNullOrWhiteSpace(x.TypeName) ? _types.OrderBy(t => t.Level).FirstOrDefault()?.Name ?? "" : x.TypeName, ModelName = x.ModelName,
+            ManufacturerName = x.ManufacturerName, CountryName = x.CountryName,
+            SerialNumber = x.SerialInput, Quantity = x.Quantity, Note = x.Note, LinkMode = x.LinkMode
+        }).ToList();
+        if (rows.Count == 0) return;
+        Clipboard.Set(_projectId, parent.Id, rows);
+        ShowMessage($"В буфер скопировано позиций: {rows.Count}. Физические ПКИ не копируются.");
+    }
+
+    private void ClearClipboard() { Clipboard.Clear(); ShowMessage("Буфер копирования очищен."); }
+
+    private async Task PasteClipboard(ParentView parent)
+    {
+        if (Clipboard.Rows.Count == 0) return;
+        if (Clipboard.ProjectId != _projectId) { ShowError("Буфер содержит позиции другого проекта. Вставка отменена."); return; }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var parentLevel = await (from i in db.Items join pm in db.ProductModels on i.ProductModelId equals pm.Id join pt in db.PkiTypes on pm.PkiTypeId equals pt.Id where i.Id == parent.Id select pt.Level).FirstAsync();
+        var lowestType = _types.OrderBy(x => x.Level).FirstOrDefault();
+        var typeNames = Clipboard.Rows.Select(x => string.IsNullOrWhiteSpace(x.TypeName) ? lowestType?.Name ?? "" : x.TypeName.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var normalizedTypeNames = typeNames.Select(x => x.ToLower()).ToArray();
+        var levels = await db.PkiTypes.AsNoTracking().Where(x => normalizedTypeNames.Contains(x.Name.ToLower())).ToDictionaryAsync(x => x.Name.ToLower(), x => x.Level);
+        var invalid = Clipboard.Rows.Where(x =>
+        {
+            var typeName = string.IsNullOrWhiteSpace(x.TypeName) ? lowestType?.Name : x.TypeName.Trim();
+
+            // Тип, введённый вручную и отсутствующий в справочнике, считается
+            // типом минимального уровня (1). Для типов из справочника всегда
+            // используется фактически заданный в справочнике уровень.
+            var level = typeName is not null && levels.TryGetValue(typeName.ToLower(), out var catalogLevel)
+                ? catalogLevel
+                : 1;
+
+            return level >= parentLevel;
+        }).ToList();
+        if (invalid.Count > 0)
+        {
+            ShowError("Вставка отменена целиком: типы ПКИ в следующих позициях не ниже уровня целевого изделия: " + string.Join(", ", invalid.Select(x => string.IsNullOrWhiteSpace(x.Designation) ? x.TypeName : x.Designation)));
+            return;
+        }
+        var order = await db.CompositionPositions.Where(x => x.ParentItemId == parent.Id).Select(x => (int?)x.PositionOrder).MaxAsync() ?? -1;
+        foreach (var row in Clipboard.Rows)
+        {
+            db.CompositionPositions.Add(new CompositionPosition
+            {
+                Id = Guid.NewGuid(), ParentItemId = parent.Id, ChildItemId = null,
+                DesignationSnapshot = row.Designation, TypeSnapshot = string.IsNullOrWhiteSpace(row.TypeName) ? _types.OrderBy(x => x.Level).FirstOrDefault()?.Name : row.TypeName, ModelSnapshot = row.ModelName,
+                ManufacturerSnapshot = row.ManufacturerName, CountrySnapshot = row.CountryName, SerialSnapshot = row.SerialNumber,
+                Quantity = row.Quantity, Note = string.IsNullOrWhiteSpace(row.Note) ? null : row.Note, PositionOrder = ++order, LinkMode = row.LinkMode
+            });
+        }
+        try
+        {
+            await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+            _selectedRows.Clear(); _lastSelectedRow = null;
+            _message = null;
+            _error = null; await LoadParents();
+        }
+        catch (Exception ex) { ShowError("Вставка отменена: " + ex.GetBaseException().Message); }
+    }
+
+    private async Task AddPosition(Guid parentId)
+    {
+        if (_selectedType is null || _selectedType.Level <= _minimumLevel) return;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var max = await db.CompositionPositions.Where(x => x.ParentItemId == parentId).Select(x => (int?)x.PositionOrder).MaxAsync() ?? -1;
+        db.CompositionPositions.Add(new CompositionPosition { Id = Guid.NewGuid(), ParentItemId = parentId, TypeSnapshot = null, Quantity = 1, PositionOrder = max + 1, LinkMode = true });
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        ShowMessage("Плановая позиция добавлена."); await LoadParents();
+    }
+
+    private void CloseFloatingMenus() { _contextRow = null; CloseMatchMenu(); }
+
+    private void RememberPointer(MouseEventArgs e) { _lastPointerX = e.ClientX; _lastPointerY = e.ClientY; }
+
+    private void OnSerialChanged(PositionView row, ChangeEventArgs e) => row.SerialInput = e.Value?.ToString() ?? "";
+
+    private async Task SerialKeyDown(KeyboardEventArgs e, PositionView row)
+    {
+        if (e.Key != "Enter") return;
+        if (!row.LinkMode && row.ChildItemId is null)
+        {
+            await SaveManual(row);
+            row.PersistedSerial = row.SerialInput.Trim();
+            return;
+        }
+        await LinkSerial(row);
+    }
+
+    private async Task LinkSerial(PositionView row)
+    {
+        _error = null; _contextRow = null;
+        var serial = row.SerialInput.Trim();
+        if (serial.Length == 0)
+        {
+            if (row.ChildItemId is not null) await Detach(row);
+            return;
+        }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var matches = await (from i in db.Items.AsNoTracking()
+            join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+            join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+            join m0 in db.Manufacturers.AsNoTracking() on pm.ManufacturerId equals m0.Id into mg
+            from m in mg.DefaultIfEmpty()
+            join c0 in db.Countries.AsNoTracking() on pm.CountryId equals c0.Id into cg
+            from c in cg.DefaultIfEmpty()
+            where i.ProjectId == _projectId && i.SerialNumber.ToLower() == serial.ToLower()
+                && !db.CompositionPositions.Any(cp => cp.ChildItemId == i.Id)
+            select new ItemInfo { Id = i.Id, ProjectId = i.ProjectId, TypeId = pt.Id, Level = pt.Level, TypeName = pt.Name, Designation = i.Designation, ModelName = pm.Name, ManufacturerName = m == null ? "" : m.Name, CountryName = c == null ? "" : c.Name, SerialNumber = i.SerialNumber }).ToListAsync();
+        if (_selectedType is not null)
+            matches = matches.Where(x => x.Level < _selectedType.Level).ToList();
+        if (matches.Count == 0) { RestoreSerial(row); ShowError("Подходящее свободное изделие с таким серийным номером не найдено. Проверьте уровень и отсутствие изделия в других составах."); return; }
+        if (matches.Count > 1)
+        {
+            _serialMatches = matches;
+            _matchPositionId = row.Id;
+            _matchX = Math.Clamp(_lastPointerX, 8, Math.Max(8, _viewportWidth - 360));
+            _matchY = Math.Clamp(_lastPointerY, 8, Math.Max(8, _viewportHeight - 300));
+            return;
+        }
+        await LinkSelectedItem(row, matches[0]);
+    }
+
+    private double _lastPointerX = 40, _lastPointerY = 80, _viewportWidth = 1200, _viewportHeight = 800;
+
+    private async Task LinkSelectedItem(PositionView row, ItemInfo item)
+    {
+        if (_selectedType is null || item.Level >= _selectedType.Level) { RestoreSerial(row); CloseMatchMenu(); ShowError("Тип комплектующего должен иметь уровень строго ниже родительского изделия."); return; }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        if (await db.CompositionPositions.AnyAsync(x => x.ChildItemId == item.Id && x.Id != row.Id)) { RestoreSerial(row); CloseMatchMenu(); ShowError("Это физическое изделие уже включено в другой состав."); return; }
+        var pos = await db.CompositionPositions.FirstOrDefaultAsync(x => x.Id == row.Id);
+        if (pos is null) return;
+        pos.ChildItemId = item.Id;
+        pos.LinkMode = true;
+        try
+        {
+            await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+            row.ChildItemId = item.Id; row.SerialInput = item.SerialNumber; row.PersistedSerial = item.SerialNumber; row.LinkMode = true;
+            CloseMatchMenu(); ShowMessage("Физическое ПКИ привязано к плановой позиции.");
+            var orderedRows = _parents.SelectMany(x => x.Positions).ToList();
+            var rowIndex = orderedRows.FindIndex(x => x.Id == row.Id);
+            var nextRow = orderedRows.Skip(Math.Max(0, rowIndex + 1)).FirstOrDefault(x => x.LinkMode && x.ChildItemId is null);
+            await LoadParents();
+            if (nextRow is not null)
+            {
+                _pendingFocusPositionId = nextRow.Id;
+                _pendingSpeechTypeName = nextRow.TypeName;
+            }
+        }
+        catch (Exception ex) { RestoreSerial(row); CloseMatchMenu(); ShowError(ex.GetBaseException().Message); }
+    }
+
+    private async Task ChooseSerialMatch(ItemInfo match)
+    {
+        var row = _parents.SelectMany(x => x.Positions).FirstOrDefault(x => x.Id == _matchPositionId);
+        if (row is not null) await LinkSelectedItem(row, match);
+    }
+
+    private void CloseMatchMenu() { _matchPositionId = null; _serialMatches.Clear(); }
+    private void CancelMatchMenu()
+    {
+        var row = _parents.SelectMany(x => x.Positions).FirstOrDefault(x => x.Id == _matchPositionId);
+        if (row is not null) RestoreSerial(row);
+        CloseMatchMenu();
+    }
+    private static void RestoreSerial(PositionView row) => row.SerialInput = row.PersistedSerial;
+
+    private async Task Detach(PositionView row)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var pos = await db.CompositionPositions.FirstOrDefaultAsync(x => x.Id == row.Id);
+        if (pos is null || pos.ChildItemId is not Guid childId) return;
+        var info = await (from i in db.Items.AsNoTracking()
+            join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+            join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+            join m0 in db.Manufacturers.AsNoTracking() on pm.ManufacturerId equals m0.Id into mg
+            from m in mg.DefaultIfEmpty()
+            join c0 in db.Countries.AsNoTracking() on pm.CountryId equals c0.Id into cg
+            from c in cg.DefaultIfEmpty()
+            where i.Id == childId
+            select new { i.Designation, Type = pt.Name, Model = pm.Name, Manufacturer = m == null ? null : m.Name, Country = c == null ? null : c.Name, i.SerialNumber }).FirstOrDefaultAsync();
+        if (info is not null)
+        {
+            pos.DesignationSnapshot = info.Designation; pos.TypeSnapshot = info.Type; pos.ModelSnapshot = info.Model;
+            pos.ManufacturerSnapshot = info.Manufacturer; pos.CountrySnapshot = info.Country;
+        }
+        pos.SerialSnapshot = null;
+        pos.ChildItemId = null;
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        row.ChildItemId = null; row.PersistedSerial = ""; row.SerialInput = "";
+        ShowMessage("Связь снята. Характеристики сохранены в плановой позиции.");
+        await LoadParents();
+    }
+
+    private async Task ToggleNested(PositionView row)
+    {
+        if (row.ChildItemId is not Guid childId) return;
+        if (row.NestedExpanded) { row.NestedExpanded = false; return; }
+        await using var db = await DbFactory.CreateDbContextAsync();
+        row.NestedLines = await ReadNestedLines(db, childId, 0, new HashSet<Guid>());
+        row.NestedExpanded = true;
+    }
+
+    private static async Task<List<NestedLine>> ReadNestedLines(PkiDbContext db, Guid parentId, int depth, HashSet<Guid> visited)
+    {
+        var result = new List<NestedLine>();
+        if (!visited.Add(parentId)) return result;
+        var positions = await db.CompositionPositions.AsNoTracking().Where(x => x.ParentItemId == parentId)
+            .OrderBy(x => x.PositionOrder).ThenBy(x => x.Id).ToListAsync();
+        foreach (var pos in positions)
+        {
+            NestedLine line;
+            Guid? next = pos.ChildItemId;
+            if (next is Guid childId)
+            {
+                var item = await (from i in db.Items.AsNoTracking()
+                    join pm in db.ProductModels.AsNoTracking() on i.ProductModelId equals pm.Id
+                    join pt in db.PkiTypes.AsNoTracking() on pm.PkiTypeId equals pt.Id
+                    join m0 in db.Manufacturers.AsNoTracking() on pm.ManufacturerId equals m0.Id into mg
+                    from m in mg.DefaultIfEmpty()
+                    join c0 in db.Countries.AsNoTracking() on pm.CountryId equals c0.Id into cg
+                    from c in cg.DefaultIfEmpty()
+                    where i.Id == childId
+                    select new NestedLine { RowKey = pos.Id, Designation = i.Designation, TypeName = pt.Name, ModelName = pm.Name, ManufacturerName = m == null ? "" : m.Name, CountryName = c == null ? "" : c.Name, SerialNumber = i.SerialNumber }).FirstOrDefaultAsync();
+                line = item ?? new NestedLine();
+            }
+            else
+            {
+                line = new NestedLine { RowKey = pos.Id, Designation = pos.DesignationSnapshot ?? "", TypeName = pos.TypeSnapshot ?? "", ModelName = pos.ModelSnapshot ?? "", ManufacturerName = pos.ManufacturerSnapshot ?? "", CountryName = pos.CountrySnapshot ?? "", SerialNumber = pos.SerialSnapshot ?? "" };
+            }
+            line.Depth = depth; line.Quantity = pos.Quantity; line.Note = pos.Note ?? "";
+            result.Add(line);
+        }
+        visited.Remove(parentId);
+        return result;
+    }
+
+    private async Task SetField(PositionView row, string field, string? value)
+    {
+        if (row.ChildItemId is not null) return;
+        var text = value?.Trim() ?? "";
+        switch (field) { case "designation": row.Designation = text; break; case "type": row.TypeName = text; break; case "model": row.ModelName = text; break; case "manufacturer": row.ManufacturerName = text; break; case "country": row.CountryName = text; break; }
+        await SaveManual(row);
+    }
+
+    private async Task SaveManual(PositionView row)
+    {
+        if (row.ChildItemId is not null) return;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var pos = await db.CompositionPositions.FirstOrDefaultAsync(x => x.Id == row.Id);
+        if (pos is null) return;
+        pos.DesignationSnapshot = row.Designation; pos.ModelSnapshot = row.ModelName;
+        pos.ManufacturerSnapshot = row.ManufacturerName; pos.CountrySnapshot = row.CountryName;
+        pos.TypeSnapshot = row.TypeName; pos.SerialSnapshot = row.SerialInput;
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        row.PersistedSerial = row.SerialInput.Trim();
+        if (!row.LinkMode) ShowMessage("Изменения плановой позиции сохранены.");
+    }
+
+    private async Task ChangeQuantity(PositionView row, string? value)
+    {
+        if (!int.TryParse(value, out var quantity) || quantity < 1) { ShowError("Количество должно быть не меньше 1."); return; }
+        row.Quantity = quantity;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var pos = await db.CompositionPositions.FirstAsync(x => x.Id == row.Id); pos.Quantity = quantity;
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        if (!row.LinkMode) ShowMessage("Количество плановой позиции сохранено.");
+    }
+
+    private async Task ChangeNote(PositionView row, string? value)
+    {
+        row.Note = value ?? "";
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var pos = await db.CompositionPositions.FirstAsync(x => x.Id == row.Id); pos.Note = string.IsNullOrWhiteSpace(row.Note) ? null : row.Note.Trim();
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        if (!row.LinkMode) ShowMessage("Примечание плановой позиции сохранено.");
+    }
+
+    private async Task ToggleLinkMode(PositionView row)
+    {
+        if (row.ChildItemId is not null) return;
+        var next = !row.LinkMode;
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var position = await db.CompositionPositions.FirstOrDefaultAsync(x => x.Id == row.Id);
+        if (position is null) return;
+        position.LinkMode = next;
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        row.LinkMode = next;
+        ShowMessage(next ? "Режим связи включён." : "Режим связи выключен.");
+    }
+
+    private async Task DeletePosition(PositionView row)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var pos = await db.CompositionPositions.FirstOrDefaultAsync(x => x.Id == row.Id);
+        if (pos is null) return;
+        db.CompositionPositions.Remove(pos); await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+        ShowMessage("Плановая позиция удалена. Физическое ПКИ, если оно было привязано, осталось в реестре.");
+        await LoadParents();
+    }
+
+    private void OpenBulkDeletePositions(Guid parentId)
+    {
+        var parent = _parents.FirstOrDefault(x => x.Id == parentId);
+        if (parent is null) return;
+        _bulkDeletePositionIds = parent.Positions.Where(x => _selectedRows.Contains(x.Id)).Select(x => x.Id).ToList();
+        if (_bulkDeletePositionIds.Count == 0) return;
+        _bulkDeleteParentId = parentId;
+        _bulkDeletePositionsError = null;
+        _bulkDeletePositionsOpen = true;
+    }
+
+    private void CancelBulkDeletePositions()
+    {
+        if (_bulkDeletePositionsSaving) return;
+        _bulkDeletePositionsOpen = false;
+        _bulkDeleteParentId = null;
+        _bulkDeletePositionIds.Clear();
+        _bulkDeletePositionsError = null;
+    }
+
+    private async Task ConfirmBulkDeletePositions()
+    {
+        if (_bulkDeletePositionsSaving || _bulkDeleteParentId is not Guid parentId || _bulkDeletePositionIds.Count == 0) return;
+        _bulkDeletePositionsSaving = true;
+        _bulkDeletePositionsError = null;
+        var ids = _bulkDeletePositionIds.Distinct().ToArray();
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            await using var tx = await db.Database.BeginTransactionAsync();
+            var deleted = await db.CompositionPositions
+                .Where(x => x.ParentItemId == parentId && ids.Contains(x.Id))
+                .ExecuteDeleteAsync();
+            await tx.CommitAsync();
+
+            _bulkDeletePositionsOpen = false;
+            _bulkDeleteParentId = null;
+            _bulkDeletePositionIds.Clear();
+            ClearSelection();
+            LiveSync.Publish(LiveSyncService.Composition, _syncOrigin);
+            ShowMessage($"Удалено плановых позиций: {deleted}. Физические ПКИ остались в реестре.");
+            await LoadParents();
+        }
+        catch (Exception ex)
+        {
+            _bulkDeletePositionsError = "Не удалось удалить выбранные позиции: " + ex.GetBaseException().Message;
+        }
+        finally { _bulkDeletePositionsSaving = false; }
+    }
+
+    private void StartDrag(Guid parentId, Guid positionId)
+    {
+        _dragParent = parentId; _dragPosition = positionId; _dropTargetPosition = null; _dropAtEndParent = null; _contextRow = null;
+    }
+    private void SetDropTarget(Guid parentId, Guid positionId)
+    {
+        if (_dragParent != parentId) return;
+        _dropAtEndParent = null;
+        _dropTargetPosition = _dragPosition == positionId ? null : positionId;
+    }
+    private void SetDropAtEnd(Guid parentId)
+    {
+        if (_dragParent != parentId) return;
+        _dropTargetPosition = null; _dropAtEndParent = parentId;
+    }
+    private void EndDrag() { _dragParent = null; _dragPosition = null; _dropTargetPosition = null; _dropAtEndParent = null; }
+
+    private async Task DropOn(Guid parentId, Guid targetId)
+    {
+        if (_dragParent != parentId || _dragPosition is not Guid sourceId || sourceId == targetId) { EndDrag(); return; }
+        await Reorder(parentId, sourceId, targetId, false);
+    }
+
+    private async Task DropAtEnd(Guid parentId)
+    {
+        if (_dragParent != parentId || _dragPosition is not Guid sourceId) { EndDrag(); return; }
+        await Reorder(parentId, sourceId, null, true);
+    }
+
+    private async Task Reorder(Guid parentId, Guid sourceId, Guid? targetId, bool append)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var rows = await db.CompositionPositions.Where(x => x.ParentItemId == parentId).OrderBy(x => x.PositionOrder).ThenBy(x => x.Id).ToListAsync();
+        var source = rows.FirstOrDefault(x => x.Id == sourceId);
+        if (source is null) { EndDrag(); return; }
+        rows.Remove(source);
+        if (append) rows.Add(source);
+        else
+        {
+            var target = rows.FirstOrDefault(x => x.Id == targetId);
+            if (target is null) { EndDrag(); return; }
+            rows.Insert(rows.IndexOf(target), source);
+        }
+        for (var i = 0; i < rows.Count; i++) rows[i].PositionOrder = i;
+        await db.SaveChangesAsync();
+        LiveSync.Publish(LiveSyncService.Composition, _syncOrigin); EndDrag(); await LoadParents();
+    }
+
+    private void OpenContextMenu(PositionView row, MouseEventArgs e)
+    {
+        var parent = _parents.FirstOrDefault(x => x.Positions.Any(p => p.Id == row.Id));
+        _contextParentId = parent?.Id;
+        _contextRow = row;
+        _contextX = Math.Clamp(e.ClientX, 8, Math.Max(8, _viewportWidth - 240));
+        _contextY = Math.Clamp(e.ClientY, 8, Math.Max(8, _viewportHeight - 210));
+        _lastPointerX = e.ClientX; _lastPointerY = e.ClientY;
+    }
+    private async Task ContextToggleLink(PositionView? row) { _contextRow = null; if (row is not null) await ToggleLinkMode(row); }
+    private async Task ContextDetach(PositionView? row) { _contextRow = null; if (row is not null) await Detach(row); }
+    private async Task ContextDelete(PositionView? row) { _contextRow = null; if (row is not null) await DeletePosition(row); }
+    private void ContextCopy(PositionView? row)
+    {
+        var parent = _parents.FirstOrDefault(x => x.Id == _contextParentId);
+        _contextRow = null;
+        if (row is null || parent is null) return;
+        _selectedRows.Clear(); _selectedRows.Add(row.Id); _selectionParentId = parent.Id; _lastSelectedRow = row.Id;
+        CopySelected(parent);
+    }
+    private async Task ContextPaste(Guid? parentId)
+    {
+        _contextRow = null;
+        var parent = _parents.FirstOrDefault(x => x.Id == parentId);
+        if (parent is not null) await PasteClipboard(parent);
+    }
+
+    private CancellationTokenSource? _noticeCts;
+    private void ShowMessage(string message) => ShowNotice(message, true);
+    private void ShowError(string message) => ShowNotice(message, false);
+    private void ShowNotice(string text, bool success)
+    {
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+        _noticeCts = new CancellationTokenSource();
+        var token = _noticeCts.Token;
+        _message = success ? text : null;
+        _error = success ? null : text;
+        // Показ toast запускается непосредственно из события, а не зависит от DOM MutationObserver.
+        // Поэтому одинаковые сообщения и повторные сохранения не блокируются пока старый toast виден.
+        _ = JS.InvokeVoidAsync("pkiFeedback.showToast", text, !success);
+        _ = ClearNoticeLater(token);
+    }
+    private async Task ClearNoticeLater(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), token);
+            await InvokeAsync(() => { _message = null; _error = null; StateHasChanged(); });
+        }
+        catch (OperationCanceledException) { }
+    }
+    public void Dispose()
+    {
+        LiveSync.Changed -= OnLiveSyncChanged;
+        if (_mainSelectionAttached) _ = JS.InvokeVoidAsync("pkiFeedback.detachMainSelectionClear");
+        _selectionDotNetRef?.Dispose();
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+    }
+
+}

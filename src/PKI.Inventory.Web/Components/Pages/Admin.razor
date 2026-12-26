@@ -1,0 +1,134 @@
+@page "/admin"
+@attribute [Authorize(Roles = "Admin")]
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject AuthenticationStateProvider AuthenticationStateProvider
+@inject IJSRuntime JS
+@inject PKI.Inventory.Web.Services.BackupManager BackupManager
+<PageTitle>PKI.Inventory — Администрирование</PageTitle>
+<div class="page-heading"><div><h1>Администрирование</h1><p class="lead">Учётные записи, активные сессии и журнал действий.</p></div></div>
+@if (_message is not null) { <div class="notice @(_isError ? "notice-error" : "notice-success")">@_message</div> }
+<section class="panel">
+    <div class="section-heading"><h2>Пользователи</h2><span class="muted">Всего: @_users.Count</span></div>
+    <div class="editor-grid">
+        <label>Логин<input @bind="_newName" maxlength="100" /></label>
+        <label>Пароль<input @bind="_newPassword" type="password" maxlength="200" /></label>
+        <label>Роль<select @bind="_newRole"><option value="User">Пользователь</option><option value="Admin">Администратор</option></select></label>
+    </div>
+    <div class="modal-footer"><button @onclick="CreateUser">Создать пользователя</button></div>
+    <div class="table-scroll"><table><thead><tr><th>Логин</th><th>Роль</th><th>Состояние</th><th>Последний вход</th><th>Действия</th></tr></thead><tbody>
+    @foreach (var u in _users)
+    {
+        <tr><td>@u.UserName</td><td>@(u.Role == "Admin" ? "Администратор" : "Пользователь")</td><td>@(u.IsBlocked ? "Заблокирован" : "Активен")</td><td>@(u.LastLoginAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm") ?? "—")</td><td class="actions-cell"><button class="button-light button-small" @onclick="() => EditUser(u)">Изменить</button><button class="@(u.IsBlocked ? "button-light" : "button-danger") button-small" @onclick="() => ToggleBlock(u.Id)">@(u.IsBlocked ? "Разблокировать" : "Заблокировать")</button></td></tr>
+    }
+    </tbody></table></div>
+    @if (_editingId is not null)
+    {
+        <div class="panel"><h3>Изменение учётной записи</h3><div class="editor-grid"><label>Логин<input @bind="_editName" maxlength="100" /></label><label>Новый пароль (оставьте пустым без изменений)<input @bind="_editPassword" type="password" maxlength="200" /></label><label>Роль<select @bind="_editRole"><option value="User">Пользователь</option><option value="Admin">Администратор</option></select></label></div><div class="modal-footer"><button class="button-light" @onclick="CancelEdit">Отмена</button><button @onclick="SaveEdit">Сохранить</button></div></div>
+    }
+    <div class="modal-footer"><button type="button" @onclick="CreateBackup" disabled="@_backupInProgress">@(_backupInProgress ? "Создание резервной копии…" : "Создать резервную копию БД")</button><span class="muted">Путь к pg_dump определяется автоматически (в том числе PostgreSQL 18 в Program Files); при необходимости его можно указать в appsettings.json.</span></div>
+</section>
+<section class="panel">
+    <div class="section-heading"><h2>Автоматическое резервное копирование</h2></div>
+    <div class="editor-grid">
+        <label class="checkbox-label"><input type="checkbox" @bind="_backupSettings.Enabled" /> Включить автоматическое резервное копирование</label>
+        <label>Периодичность<select @bind="_backupSettings.Frequency"><option value="Daily">Ежедневно</option><option value="Weekly">Еженедельно</option><option value="Monthly">Ежемесячно</option></select></label>
+        @if (_backupSettings.Frequency == "Weekly")
+        {
+            <label>День недели<select @bind="_backupSettings.DayOfWeek"><option value="1">Понедельник</option><option value="2">Вторник</option><option value="3">Среда</option><option value="4">Четверг</option><option value="5">Пятница</option><option value="6">Суббота</option><option value="0">Воскресенье</option></select></label>
+        }
+        @if (_backupSettings.Frequency == "Monthly")
+        {
+            <label>День месяца<input type="number" min="1" max="31" @bind="_backupSettings.DayOfMonth" /></label>
+        }
+        <label>Время (локальное время сервера)<input type="time" value="@_backupSettings.Time" @onchange="OnBackupTimeChanged" /></label>
+    </div>
+    <div class="modal-footer"><button @onclick="SaveBackupSettings">Сохранить расписание</button></div>
+    @if (_backupSettingsMessage is not null)
+    {
+        <div class="notice @(_backupSettingsError ? "notice-error" : "notice-success")">@_backupSettingsMessage</div>
+    }
+    <p class="muted">По умолчанию: ежедневно в 02:00; еженедельно — по понедельникам; ежемесячно — первого числа. Если в месяце нет выбранного числа, запуск выполняется в последний день месяца. Настройки сохраняются в App_Data/backup-schedule.json, таблицы БД не изменяются.</p>
+    <div class="table-scroll"><table><tbody>
+        <tr><th>Последняя успешная копия</th><td>@(_backupState?.LastSuccessAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Ещё не создавалась")</td></tr>
+        <tr><th>Последняя попытка</th><td>@(_backupState?.LastAttemptAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Ещё не выполнялась")</td></tr>
+        <tr><th>Результат</th><td>@(_backupState?.LastResult ?? "Нет данных")</td></tr>
+    </tbody></table></div>
+</section>
+<section class="panel table-panel"><div class="section-heading"><h2>Активные сессии</h2><button class="button-light button-small" @onclick="Load">Обновить</button></div>
+@if (_sessions.Count == 0) { <p class="empty-state">Активных сессий нет.</p> } else { <div class="table-scroll"><table><thead><tr><th>Пользователь</th><th>Начало</th><th>Последняя активность</th><th>IP</th><th>Браузер / клиент</th><th></th></tr></thead><tbody>@foreach (var s in _sessions) { <tr><td>@s.UserName</td><td>@s.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@s.LastSeenAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@(s.RemoteIp ?? "—")</td><td>@(s.UserAgent ?? "—")</td><td><button class="button-danger button-small" @onclick="() => EndSession(s.Id)">Завершить</button></td></tr> }</tbody></table></div> }
+</section>
+<section class="panel table-panel"><div class="section-heading"><h2>Журнал аудита</h2></div><div class="table-scroll"><table><thead><tr><th>Дата</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>Детали</th></tr></thead><tbody>@foreach (var a in _audit) { <tr><td>@a.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@(a.UserName ?? "Система")</td><td>@a.Action</td><td>@a.EntityType · @a.EntityId</td><td>@a.Details</td></tr> }</tbody></table></div></section>
+@code {
+    private sealed record UserRow(Guid Id, string UserName, string Role, bool IsBlocked, DateTimeOffset? LastLoginAt);
+    private sealed record SessionRow(Guid Id, string UserName, DateTimeOffset CreatedAt, DateTimeOffset LastSeenAt, string? RemoteIp, string? UserAgent);
+    private sealed record AuditRow(DateTimeOffset CreatedAt, string? UserName, string Action, string EntityType, string? EntityId, string? Details);
+    private List<UserRow> _users = []; private List<SessionRow> _sessions = []; private List<AuditRow> _audit = [];
+    private string _newName = ""; private string _newPassword = ""; private string _newRole = "User";
+    private Guid? _editingId; private string _editName = ""; private string _editPassword = ""; private string _editRole = "User";
+    private string? _message; private bool _isError; private bool _backupInProgress;
+    private string? _backupSettingsMessage; private bool _backupSettingsError;
+    private PKI.Inventory.Web.Services.BackupScheduleOptions _backupSettings = new();
+    private PKI.Inventory.Web.Services.BackupScheduleState? _backupState;
+    protected override async Task OnInitializedAsync() { _backupState = await BackupManager.GetStateAsync(); _backupSettings = _backupState.Settings; await Load(); }
+    private async Task<Guid> CurrentUserId() { var state = await AuthenticationStateProvider.GetAuthenticationStateAsync(); return Guid.Parse(state.User.FindFirstValue(ClaimTypes.NameIdentifier)!); }
+    private async Task Load() {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        _users = await db.AppUsers.AsNoTracking().OrderBy(x => x.UserName).Select(x => new UserRow(x.Id,x.UserName,x.Role,x.IsBlocked,x.LastLoginAt)).ToListAsync();
+        var sessionData = await (from s in db.UserSessions.AsNoTracking() join u in db.AppUsers.AsNoTracking() on s.UserId equals u.Id where s.EndedAt == null && s.ExpiresAt > DateTimeOffset.UtcNow orderby s.LastSeenAt descending select new { s.Id, u.UserName, s.CreatedAt, s.LastSeenAt, s.RemoteIp, s.UserAgent }).ToListAsync();
+        _sessions = sessionData.Select(s => new SessionRow(s.Id,s.UserName,s.CreatedAt,s.LastSeenAt,s.RemoteIp?.ToString(),s.UserAgent)).ToList();
+        _audit = await (from a in db.AuditLog.AsNoTracking() join u0 in db.AppUsers.AsNoTracking() on a.UserId equals u0.Id into users from u in users.DefaultIfEmpty() orderby a.CreatedAt descending select new AuditRow(a.CreatedAt,u == null ? null : u.UserName,a.Action,a.EntityType,a.EntityId,a.Details)).Take(200).ToListAsync();
+    }
+    private Task Log(PkiDbContext db, Guid userId, string action, string type, string? id, string? details = null) { db.AuditLog.Add(new AuditLogEntry { UserId=userId, Action=action, EntityType=type, EntityId=id, Details=details == null ? null : System.Text.Json.JsonSerializer.Serialize(new { details }), CreatedAt=DateTimeOffset.UtcNow }); return Task.CompletedTask; }
+    private async Task CreateUser() {
+        _message=null; if (string.IsNullOrWhiteSpace(_newName) || string.IsNullOrWhiteSpace(_newPassword)) { Fail("Укажите логин и пароль."); return; }
+        await using var db=await DbFactory.CreateDbContextAsync(); var name=_newName.Trim(); if(await db.AppUsers.AnyAsync(x=>x.UserName.ToLower()==name.ToLower())) { Fail("Пользователь с таким логином уже существует."); return; }
+        var u=new AppUser { Id=Guid.NewGuid(), UserName=name, Role=_newRole=="Admin"?"Admin":"User", CreatedAt=DateTimeOffset.UtcNow }; u.PasswordHash=new PasswordHasher<AppUser>().HashPassword(u,_newPassword); db.AppUsers.Add(u); await Log(db,await CurrentUserId(),"USER_CREATED","User",u.Id.ToString(),name); await db.SaveChangesAsync(); _newName="";_newPassword="";_newRole="User";Success("Пользователь создан."); await Load();
+    }
+    private void EditUser(UserRow u) { _editingId=u.Id;_editName=u.UserName;_editRole=u.Role;_editPassword=""; }
+    private void CancelEdit()=>_editingId=null;
+    private async Task SaveEdit() { if(_editingId is not Guid id)return; if(string.IsNullOrWhiteSpace(_editName)){Fail("Логин не может быть пустым.");return;} await using var db=await DbFactory.CreateDbContextAsync();var u=await db.AppUsers.FirstOrDefaultAsync(x=>x.Id==id);if(u is null)return;var name=_editName.Trim();if(await db.AppUsers.AnyAsync(x=>x.Id!=id&&x.UserName.ToLower()==name.ToLower())){Fail("Такой логин уже занят.");return;}var role=_editRole=="Admin"?"Admin":"User";if(u.Role=="Admin"&&role!="Admin"&&!u.IsBlocked&&await db.AppUsers.CountAsync(x=>x.Role=="Admin"&&!x.IsBlocked)<=1){Fail("Нельзя понизить роль последнего активного администратора.");return;}u.UserName=name;u.Role=role;if(!string.IsNullOrWhiteSpace(_editPassword))u.PasswordHash=new PasswordHasher<AppUser>().HashPassword(u,_editPassword);var now=DateTimeOffset.UtcNow;var sessions=await db.UserSessions.Where(x=>x.UserId==id&&x.EndedAt==null).ToListAsync();foreach(var session in sessions)session.EndedAt=now;await Log(db,await CurrentUserId(),"USER_UPDATED","User",id.ToString(),name);await db.SaveChangesAsync();_editingId=null;Success("Изменения сохранены. Активные сессии пользователя завершены.");await Load(); }
+    private async Task ToggleBlock(Guid id) { var current=await CurrentUserId(); if(id==current){Fail("Нельзя заблокировать собственную учётную запись.");return;} await using var db=await DbFactory.CreateDbContextAsync();var u=await db.AppUsers.FirstOrDefaultAsync(x=>x.Id==id);if(u is null)return; if(!u.IsBlocked && u.Role=="Admin" && await db.AppUsers.CountAsync(x=>x.Role=="Admin"&&!x.IsBlocked)<=1){Fail("Нельзя заблокировать последнего активного администратора.");return;}u.IsBlocked=!u.IsBlocked;if(u.IsBlocked){var now=DateTimeOffset.UtcNow;var sessions=await db.UserSessions.Where(x=>x.UserId==id&&x.EndedAt==null).ToListAsync();foreach(var s in sessions)s.EndedAt=now;}await Log(db,current,u.IsBlocked?"USER_BLOCKED":"USER_UNBLOCKED","User",id.ToString());await db.SaveChangesAsync();Success(u.IsBlocked?"Пользователь заблокирован, его сессии завершены.":"Пользователь разблокирован.");await Load(); }
+    private async Task EndSession(Guid id) { await using var db=await DbFactory.CreateDbContextAsync();var s=await db.UserSessions.FirstOrDefaultAsync(x=>x.Id==id&&x.EndedAt==null);if(s is null)return;s.EndedAt=DateTimeOffset.UtcNow;await Log(db,await CurrentUserId(),"SESSION_TERMINATED","Session",id.ToString());await db.SaveChangesAsync();Success("Сессия завершена.");await Load(); }
+    private void OnBackupTimeChanged(ChangeEventArgs e)
+    {
+        _backupSettings.Time = e.Value?.ToString() ?? "02:00";
+    }
+
+    private async Task SaveBackupSettings()
+    {
+        _backupSettingsMessage = null;
+        try
+        {
+            await BackupManager.SaveSettingsAsync(_backupSettings);
+            _backupState = await BackupManager.GetStateAsync();
+            _backupSettingsMessage = "Расписание сохранено. Планировщик применит новые параметры.";
+            _backupSettingsError = false;
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (Exception ex)
+        {
+            _backupSettingsMessage = "Не удалось сохранить расписание: " + ex.Message;
+            _backupSettingsError = true;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+    private async Task CreateBackup()
+    {
+        if (_backupInProgress) return;
+        _backupInProgress = true;
+        try
+        {
+            await JS.InvokeAsync<bool>("pkiFeedback.createBackup");
+            _backupState = await BackupManager.GetStateAsync();
+        }
+        catch (Exception)
+        {
+            await JS.InvokeVoidAsync("pkiFeedback.showToast", "Не удалось выполнить запрос на создание резервной копии.", true);
+        }
+        finally
+        {
+            _backupInProgress = false;
+        }
+    }
+    private void Fail(string m){_message=m;_isError=true;} private void Success(string m){_message=m;_isError=false;}
+}

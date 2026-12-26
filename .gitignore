@@ -1,0 +1,16 @@
+# .NET build output and local IDE state
+**/bin/
+**/obj/
+.vs/
+**/.vs/
+*.user
+*.suo
+
+# Local configuration may contain database credentials
+src/PKI.Inventory.Web/appsettings.json
+src/PKI.Inventory.Web/appsettings.*.json
+!src/PKI.Inventory.Web/appsettings.example.json
+
+# Local operational data and documents
+src/PKI.Inventory.Web/App_Data/
+src/PKI.Inventory.Web/Backups/

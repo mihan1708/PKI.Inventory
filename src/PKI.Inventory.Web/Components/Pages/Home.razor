@@ -1,0 +1,136 @@
+@page "/"
+@implements IDisposable
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject LiveSyncService LiveSync
+@inject PKI.Inventory.Web.Services.BackupManager BackupManager
+<PageTitle>PKI.Inventory — Обзор</PageTitle>
+<div class="page-heading"><div><h1>Обзор</h1><p class="lead">Сводные показатели по проектам, комплектованию и составу ПКИ.</p></div></div>
+@if (_error is not null) { <div class="notice notice-error">Не удалось загрузить обзор: @_error</div> }
+@if (_loading) { <div class="panel"><p>Загрузка показателей…</p></div> }
+else
+{
+    <section class="panel">
+        <div class="section-heading"><h2>Разделы обзора</h2></div>
+        <div class="overview-tabs" role="tablist">
+            <button class="@TabClass("summary")" @onclick='() => SelectTab("summary")'>Общая сводка</button>
+            <button class="@TabClass("completion")" @onclick='() => SelectTab("completion")'>Комплектование</button>
+            <button class="@TabClass("composition")" @onclick='() => SelectTab("composition")'>Состав ПКИ</button>
+        </div>
+        @if (_tab == "summary")
+        {
+            <div class="overview-cards">
+                <article class="overview-card"><span>Всего проектов</span><strong>@_summary.Projects</strong></article>
+                <article class="overview-card"><span>Всего ПКИ</span><strong>@_summary.Items</strong></article>
+                <article class="overview-card"><span>Пользователей системы</span><strong>@_summary.Users</strong></article>
+            </div>
+            <div class="table-scroll"><table><tbody>
+                <tr><th>Последнее успешное резервное копирование</th><td>@(_summary.LastBackup?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Ещё не создавалось")</td></tr>
+                <tr><th>Версия приложения</th><td>@_summary.Version</td></tr>
+            </tbody></table></div>
+        }
+        else if (_tab == "completion")
+        {
+            <div class="overview-filter"><label for="completion-project-filter">Проект</label><input id="completion-project-filter" list="overview-projects" @bind="_projectFilter" @bind:event="oninput" placeholder="Все проекты — начните вводить название" /><button class="button-light button-small" @onclick="ClearFilter" disabled="@string.IsNullOrEmpty(_projectFilter)">Сбросить</button></div>
+            <div class="table-scroll"><table><thead><tr><th>Проект</th><th>Комплектуемые ПКИ</th><th>Готовые</th><th>Неготовые</th><th>Готовность</th></tr></thead><tbody>
+            @foreach (var row in FilteredCompletion)
+            {
+                <tr><td>@row.ProjectName</td><td>@row.Total</td><td>@row.Ready</td><td>@row.NotReady</td><td>@row.Percent.ToString("0.#")%</td></tr>
+            }
+            </tbody></table></div>
+            @if (FilteredCompletion.Count == 0) { <p class="empty-state">Выберите проект из подсказок или очистите поле, чтобы показать все проекты.</p> }
+        }
+        else
+        {
+            <div class="overview-filter"><label for="composition-project-filter">Проект</label><input id="composition-project-filter" list="overview-projects" @bind="_projectFilter" @bind:event="oninput" placeholder="Все проекты — начните вводить название" /><button class="button-light button-small" @onclick="ClearFilter" disabled="@string.IsNullOrEmpty(_projectFilter)">Сбросить</button></div>
+            <div class="table-scroll"><table><thead><tr><th>Проект</th><th>Системные блоки</th><th>ПЭВМ</th><th>КСВТ</th><th>Всего ПКИ</th></tr></thead><tbody>
+            @foreach (var row in FilteredComposition)
+            {
+                <tr><td>@row.ProjectName</td><td>@row.SystemBlocks</td><td>@row.Pevm</td><td>@row.Ksvt</td><td>@row.Total</td></tr>
+            }
+            </tbody></table></div>
+            @if (FilteredComposition.Count == 0) { <p class="empty-state">Выберите проект из подсказок или очистите поле, чтобы показать все проекты.</p> }
+        }
+        <datalist id="overview-projects">@foreach (var name in _projectNames) { <option value="@name">@name</option> }</datalist>
+    </section>
+}
+<style>
+.overview-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 22px}.overview-tabs button{background:var(--surface-muted,#f1f3f5);color:var(--text,#222);border:1px solid var(--border,#ddd)}.overview-tabs button.active{background:var(--primary,#245a86);color:white;border-color:var(--primary,#245a86)}
+.overview-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:8px 0 22px}.overview-card{border:1px solid var(--border,#ddd);border-radius:10px;padding:18px;display:flex;flex-direction:column;gap:8px}.overview-card span{color:var(--muted,#666);font-size:.92rem}.overview-card strong{font-size:2rem;font-weight:700}
+.overview-filter{display:flex;align-items:end;gap:10px;flex-wrap:wrap;margin:8px 0 18px}.overview-filter label{font-weight:600}.overview-filter input{min-width:min(360px,100%);padding:9px 11px;border:1px solid var(--border,#ccc);border-radius:7px;background:var(--surface,#fff);color:inherit}
+</style>
+@code {
+    private sealed record Summary(int Projects, int Items, int Users, DateTimeOffset? LastBackup, string Version);
+    private sealed record CompletionRow(Guid ProjectId, string ProjectName, int Total, int Ready)
+    {
+        public int NotReady => Total - Ready;
+        public double Percent => Total == 0 ? 0 : Ready * 100d / Total;
+    }
+    private sealed record CompositionRow(Guid ProjectId, string ProjectName, int SystemBlocks, int Pevm, int Ksvt, int Total);
+    private sealed record ItemInfo(Guid Id, Guid ProjectId, int Level, string TypeName);
+    private Summary _summary = new(0, 0, 0, null, "—");
+    private List<CompletionRow> _completion = [];
+    private List<CompositionRow> _composition = [];
+    private List<string> _projectNames = [];
+    private string _tab = "summary";
+    private string _projectFilter = "";
+    private string? _error;
+    private bool _loading = true;
+    private List<CompletionRow> FilteredCompletion => string.IsNullOrWhiteSpace(_projectFilter) ? _completion : _completion.Where(x => string.Equals(x.ProjectName, _projectFilter.Trim(), StringComparison.CurrentCultureIgnoreCase)).ToList();
+    private List<CompositionRow> FilteredComposition => string.IsNullOrWhiteSpace(_projectFilter) ? _composition : _composition.Where(x => string.Equals(x.ProjectName, _projectFilter.Trim(), StringComparison.CurrentCultureIgnoreCase)).ToList();
+
+    protected override async Task OnInitializedAsync()
+    {
+        LiveSync.Changed += OnLiveSyncChanged;
+        await Load();
+    }
+    private string TabClass(string tab) => _tab == tab ? "active" : "";
+    private void SelectTab(string tab) { _tab = tab; _projectFilter = ""; }
+    private void ClearFilter() => _projectFilter = "";
+    private void OnLiveSyncChanged(LiveSyncService.Change change)
+    {
+        if (change.Topic is not (LiveSyncService.Projects or LiveSyncService.Items or LiveSyncService.Composition or LiveSyncService.Directories)) return;
+        _ = InvokeAsync(async () => { await Load(); StateHasChanged(); });
+    }
+    public void Dispose() => LiveSync.Changed -= OnLiveSyncChanged;
+
+    private async Task Load()
+    {
+        _loading = true; _error = null;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            var projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).Select(x => new { x.Id, x.Name }).ToListAsync();
+            var types = await db.PkiTypes.AsNoTracking().ToListAsync();
+            var minimumLevel = types.Count == 0 ? 0 : types.Min(x => x.Level);
+            var items = await (from item in db.Items.AsNoTracking()
+                               join model in db.ProductModels.AsNoTracking() on item.ProductModelId equals model.Id
+                               join type in db.PkiTypes.AsNoTracking() on model.PkiTypeId equals type.Id
+                               select new ItemInfo(item.Id, item.ProjectId, type.Level, type.Name)).ToListAsync();
+            var parentIds = items.Where(x => x.Level > minimumLevel).Select(x => x.Id).ToList();
+            var positions = await db.CompositionPositions.AsNoTracking()
+                .Where(x => parentIds.Contains(x.ParentItemId))
+                .Select(x => new { x.ParentItemId, x.ChildItemId, x.LinkMode }).ToListAsync();
+            var positionsByParent = positions.GroupBy(x => x.ParentItemId).ToDictionary(g => g.Key, g => g.ToList());
+            var completion = new List<CompletionRow>();
+            var composition = new List<CompositionRow>();
+            foreach (var project in projects)
+            {
+                var projectItems = items.Where(x => x.ProjectId == project.Id).ToList();
+                var parents = projectItems.Where(x => x.Level > minimumLevel).ToList();
+                var ready = parents.Count(x => !positionsByParent.TryGetValue(x.Id, out var rows) || rows.Count == 0 || (rows.Any(p => p.LinkMode) && rows.Where(p => p.LinkMode).All(p => p.ChildItemId is not null)));
+                completion.Add(new CompletionRow(project.Id, project.Name, parents.Count, ready));
+                var blocks = projectItems.Count(x => x.TypeName.Contains("Системный блок", StringComparison.CurrentCultureIgnoreCase));
+                var pevm = projectItems.Count(x => x.TypeName.Contains("ПЭВМ", StringComparison.CurrentCultureIgnoreCase));
+                var ksvt = projectItems.Count(x => x.TypeName.Contains("КСВТ", StringComparison.CurrentCultureIgnoreCase));
+                composition.Add(new CompositionRow(project.Id, project.Name, blocks, pevm, ksvt, projectItems.Count));
+            }
+            var backup = await BackupManager.GetStateAsync();
+            _projectNames = projects.Select(x => x.Name).ToList();
+            _completion = completion; _composition = composition;
+            _summary = new Summary(projects.Count, items.Count, await db.AppUsers.CountAsync(), backup.LastSuccessAt,
+                typeof(Home).Assembly.GetName().Version?.ToString(3) ?? "—");
+        }
+        catch (Exception ex) { _error = ex.GetBaseException().Message; }
+        finally { _loading = false; }
+    }
+}

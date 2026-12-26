@@ -1,0 +1,257 @@
+@page "/directories"
+@implements IDisposable
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject LiveSyncService LiveSync
+@inject IJSRuntime JS
+<PageTitle>PKI.Inventory — Справочники</PageTitle>
+
+<h1>Справочники</h1>
+<p class="lead">Управление типами ПКИ, странами производства, производителями и моделями.</p>
+@if (_message is not null) { <div class="notice @(_isError ? "notice-error" : "notice-success")">@_message</div> }
+
+<div class="directory-tabs" role="tablist" aria-label="Справочники">
+    <button class="@TypesTabClass" @onclick="SelectTypes">Типы ПКИ <span>@_types.Count</span></button>
+    <button class="@CountriesTabClass" @onclick="SelectCountries">Страны <span>@_countries.Count</span></button>
+    <button class="@ManufacturersTabClass" @onclick="SelectManufacturers">Производители <span>@_manufacturers.Count</span></button>
+    <button class="@ModelsTabClass" @onclick="SelectModels">Модели <span>@_models.Count</span></button>
+</div>
+
+@if (_tab == "types")
+{
+    <section class="panel">
+        <h2>@(_editingId is null ? "Добавить тип ПКИ" : "Редактировать тип ПКИ")</h2>
+        <div class="form-row directory-form">
+            <input data-live-edit-key="directory-name" @bind="_name" maxlength="200" placeholder="Наименование типа ПКИ" />
+            <input data-live-edit-key="directory-level" type="number" min="1" @bind="_level" placeholder="Числовой уровень" />
+            <button @onclick="SaveType" disabled="@string.IsNullOrWhiteSpace(_name)">@(_editingId is null ? "Добавить" : "Сохранить")</button>
+            @if (_editingId is not null) { <button class="button-light" @onclick="ResetEditor">Отмена</button> }
+        </div>
+    </section>
+    <section class="panel table-panel"><div class="table-scroll"><table><thead><tr><th>Наименование</th><th>Уровень</th><th></th></tr></thead><tbody>
+    @foreach (var x in _types) { <tr><td>@x.Name</td><td>@x.Level</td><td class="actions-cell"><button class="button-light button-small" @onclick="() => EditType(x)">Изменить</button><button class="button-danger button-small" @onclick="() => DeleteType(x.Id)">Удалить</button></td></tr> }
+    </tbody></table>@if (_types.Count == 0) { <div class="empty-state">Типы ПКИ ещё не добавлены.</div> }</div></section>
+}
+else if (_tab == "countries" || _tab == "manufacturers")
+{
+    <section class="panel">
+        <h2>@(_editingId is null ? (_tab == "countries" ? "Добавить страну" : "Добавить производителя") : (_tab == "countries" ? "Редактировать страну" : "Редактировать производителя"))</h2>
+        <div class="form-row directory-form">
+            <input data-live-edit-key="directory-name" @bind="_name" maxlength="200" placeholder="@(_tab == "countries" ? "Наименование страны" : "Наименование производителя")" />
+            <button @onclick="SaveSimpleCatalog" disabled="@string.IsNullOrWhiteSpace(_name)">@(_editingId is null ? "Добавить" : "Сохранить")</button>
+            @if (_editingId is not null) { <button class="button-light" @onclick="ResetEditor">Отмена</button> }
+        </div>
+    </section>
+    <section class="panel table-panel"><div class="table-scroll"><table><thead><tr><th>Наименование</th><th></th></tr></thead><tbody>
+    @if (_tab == "countries")
+    {
+        @foreach (var x in _countries) { <tr><td>@x.Name</td><td class="actions-cell"><button class="button-light button-small" @onclick="() => EditCountry(x)">Изменить</button><button class="button-danger button-small" @onclick="() => DeleteCountry(x.Id)">Удалить</button></td></tr> }
+    }
+    else
+    {
+        @foreach (var x in _manufacturers) { <tr><td>@x.Name</td><td class="actions-cell"><button class="button-light button-small" @onclick="() => EditManufacturer(x)">Изменить</button><button class="button-danger button-small" @onclick="() => DeleteManufacturer(x.Id)">Удалить</button></td></tr> }
+    }
+    </tbody></table>@if ((_tab == "countries" && _countries.Count == 0) || (_tab == "manufacturers" && _manufacturers.Count == 0)) { <div class="empty-state">Записей пока нет.</div> }</div></section>
+}
+else if (_tab == "models")
+{
+    <section class="panel">
+        <h2>@(_editingId is null ? "Добавить модель" : "Редактировать модель")</h2>
+        <div class="editor-grid directory-model-form">
+            <label>Тип ПКИ <select data-live-edit-key="directory-model-type" @bind="_modelTypeId"><option value="">Выберите тип</option>@foreach (var x in _types) { <option value="@x.Id">@x.Name (уровень @x.Level)</option> }</select></label>
+            <label>Наименование модели <input data-live-edit-key="directory-model-name" @bind="_name" maxlength="250" placeholder="Модель" /></label>
+            <label>Производитель <select data-live-edit-key="directory-model-manufacturer" @bind="_modelManufacturerId"><option value="">Не указан</option>@foreach (var x in _manufacturers) { <option value="@x.Id">@x.Name</option> }</select></label>
+            <label>Страна производства <select data-live-edit-key="directory-model-country" @bind="_modelCountryId"><option value="">Не указана</option>@foreach (var x in _countries) { <option value="@x.Id">@x.Name</option> }</select></label>
+        </div>
+        <div class="modal-footer"><button @onclick="SaveModel" disabled="@(!Guid.TryParse(_modelTypeId, out _) || string.IsNullOrWhiteSpace(_name))">@(_editingId is null ? "Добавить модель" : "Сохранить модель")</button>@if (_editingId is not null) { <button class="button-light" @onclick="ResetEditor">Отмена</button> }</div>
+    </section>
+    <section class="panel directory-model-filters">
+        <label>Тип ПКИ <select @bind="_filterTypeId"><option value="">Все типы</option>@foreach (var x in _types) { <option value="@x.Id">@x.Name</option> }</select></label>
+        <label>Страна <select @bind="_filterCountryId"><option value="">Все страны</option>@foreach (var x in _countries) { <option value="@x.Id">@x.Name</option> }</select></label>
+        <label>Производитель <select @bind="_filterManufacturerId"><option value="">Все производители</option>@foreach (var x in _manufacturers) { <option value="@x.Id">@x.Name</option> }</select></label>
+        <button type="button" class="button-light" @onclick="ResetModelFilters" disabled="@(!HasModelFilters)">Сбросить фильтры</button>
+        <span class="directory-filter-count">Показано: @FilteredModels.Count из @_models.Count</span>
+    </section>
+    <section class="panel table-panel"><div class="table-scroll"><table><thead><tr><th>Тип ПКИ</th><th>Модель</th><th>Производитель</th><th>Страна</th><th></th></tr></thead><tbody>
+    @foreach (var x in FilteredModels) { <tr><td>@x.TypeName</td><td>@x.Name</td><td>@(x.ManufacturerName ?? "—")</td><td>@(x.CountryName ?? "—")</td><td class="actions-cell"><button class="button-light button-small" @onclick="() => EditModel(x)">Изменить</button><button class="button-danger button-small" @onclick="() => DeleteModel(x.Id)">Удалить</button></td></tr> }
+    </tbody></table>@if (_models.Count == 0) { <div class="empty-state">Модели ещё не добавлены. Модель также может быть создана автоматически при регистрации ПКИ.</div> } else if (FilteredModels.Count == 0) { <div class="empty-state">По выбранным фильтрам модели не найдены.</div> }</div></section>
+}
+
+@code {
+    private readonly Guid _syncOrigin = Guid.NewGuid();
+    private bool _syncRefreshing;
+    private bool _syncRefreshPending;
+    private void OnLiveSyncChanged(LiveSyncService.Change change)
+    {
+        if (change.Origin == _syncOrigin || !(change.Topic == LiveSyncService.Directories)) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (_syncRefreshing) { _syncRefreshPending = true; return; }
+            _syncRefreshing = true;
+            try { var scrollState = await JS.InvokeAsync<string>("pkiFeedback.captureScrollState"); await Load(); await JS.InvokeVoidAsync("pkiFeedback.restoreScrollState", scrollState); }
+            catch { /* Live refresh failures must not interrupt the active user workflow. */ }
+            finally
+            {
+                _syncRefreshing = false;
+                StateHasChanged();
+                if (_syncRefreshPending)
+                {
+                    _syncRefreshPending = false;
+                    OnLiveSyncChanged(new LiveSyncService.Change(change.Topic, Guid.Empty, DateTimeOffset.UtcNow));
+                }
+            }
+        });
+    }
+
+    private sealed class ModelRow { public Guid Id { get; set; } public Guid TypeId { get; set; } public string TypeName { get; set; } = ""; public string Name { get; set; } = ""; public Guid? ManufacturerId { get; set; } public string? ManufacturerName { get; set; } public Guid? CountryId { get; set; } public string? CountryName { get; set; } }
+    private List<PkiType> _types = [];
+    private List<Country> _countries = [];
+    private List<Manufacturer> _manufacturers = [];
+    private List<ModelRow> _models = [];
+    private string _tab = "types";
+    private Guid? _editingId;
+    private string _name = "";
+    private int _level = 1;
+    private string _modelTypeId = "";
+    private string _modelManufacturerId = "";
+    private string _modelCountryId = "";
+    private string _filterTypeId = "";
+    private string _filterCountryId = "";
+    private string _filterManufacturerId = "";
+    private bool HasModelFilters => _filterTypeId.Length > 0 || _filterCountryId.Length > 0 || _filterManufacturerId.Length > 0;
+    private List<ModelRow> FilteredModels => _models.Where(x =>
+        (string.IsNullOrEmpty(_filterTypeId) || x.TypeId.ToString() == _filterTypeId) &&
+        (string.IsNullOrEmpty(_filterCountryId) || x.CountryId?.ToString() == _filterCountryId) &&
+        (string.IsNullOrEmpty(_filterManufacturerId) || x.ManufacturerId?.ToString() == _filterManufacturerId)).ToList();
+    private void ResetModelFilters() { _filterTypeId = ""; _filterCountryId = ""; _filterManufacturerId = ""; }
+    private string? _message;
+    private bool _isError;
+
+    protected override async Task OnInitializedAsync() { LiveSync.Changed += OnLiveSyncChanged; await Load(); }
+    private string TypesTabClass => _tab == "types" ? "directory-tab active" : "directory-tab";
+    private string CountriesTabClass => _tab == "countries" ? "directory-tab active" : "directory-tab";
+    private string ManufacturersTabClass => _tab == "manufacturers" ? "directory-tab active" : "directory-tab";
+    private string ModelsTabClass => _tab == "models" ? "directory-tab active" : "directory-tab";
+    private void SelectTypes() => SelectTab("types");
+    private void SelectCountries() => SelectTab("countries");
+    private void SelectManufacturers() => SelectTab("manufacturers");
+    private void SelectModels() => SelectTab("models");
+    private void SelectTab(string tab) { _tab = tab; ResetEditor(); _message = null; }
+
+    private async Task Load()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        _types = await db.PkiTypes.AsNoTracking().OrderBy(x => x.Level).ThenBy(x => x.Name).ToListAsync();
+        _countries = await db.Countries.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+        _manufacturers = await db.Manufacturers.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+        _models = await (from m in db.ProductModels.AsNoTracking()
+            join t in db.PkiTypes.AsNoTracking() on m.PkiTypeId equals t.Id
+            join mf0 in db.Manufacturers.AsNoTracking() on m.ManufacturerId equals mf0.Id into mfg
+            from mf in mfg.DefaultIfEmpty()
+            join c0 in db.Countries.AsNoTracking() on m.CountryId equals c0.Id into ctry
+            from c in ctry.DefaultIfEmpty()
+            where m.Name != ""
+            select new ModelRow { Id = m.Id, TypeId = m.PkiTypeId, TypeName = t.Name, Name = m.Name, ManufacturerId = m.ManufacturerId, ManufacturerName = mf == null ? null : mf.Name, CountryId = m.CountryId, CountryName = c == null ? null : c.Name })
+            .OrderBy(x => x.TypeName).ThenBy(x => x.Name).ToListAsync();
+    }
+
+    private void ResetEditor() { _editingId = null; _name = ""; _level = 1; _modelTypeId = ""; _modelManufacturerId = ""; _modelCountryId = ""; }
+    private void EditType(PkiType x) { _editingId = x.Id; _name = x.Name; _level = x.Level; _message = null; }
+    private void EditCountry(Country x) { _editingId = x.Id; _name = x.Name; _message = null; }
+    private void EditManufacturer(Manufacturer x) { _editingId = x.Id; _name = x.Name; _message = null; }
+    private void EditModel(ModelRow x) { _editingId = x.Id; _name = x.Name; _modelTypeId = x.TypeId.ToString(); _modelManufacturerId = x.ManufacturerId?.ToString() ?? ""; _modelCountryId = x.CountryId?.ToString() ?? ""; _message = null; }
+
+    private async Task SaveType()
+    {
+        var name = _name.Trim(); if (name.Length == 0 || _level < 1) { ShowError("Укажите название и положительный числовой уровень типа."); return; }
+        try { await using var db = await DbFactory.CreateDbContextAsync();
+            if (await db.PkiTypes.AnyAsync(x => x.Name.ToLower() == name.ToLower() && (_editingId == null || x.Id != _editingId.Value))) { ShowError("Тип ПКИ с таким названием уже существует."); return; }
+            if (_editingId is Guid id)
+            {
+                var x = await db.PkiTypes.FirstAsync(x => x.Id == id);
+                if (x.Level != _level && await db.Items.AnyAsync(item => db.ProductModels.Any(model => model.Id == item.ProductModelId && model.PkiTypeId == id)))
+                {
+                    ShowError("Нельзя менять уровень типа: он уже используется зарегистрированными изделиями. Это может нарушить уровни вложенности состава.");
+                    return;
+                }
+                x.Name = name; x.Level = _level;
+            }
+            else db.PkiTypes.Add(new PkiType { Id = Guid.NewGuid(), Name = name, Level = _level });
+            await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ResetEditor(); ShowSuccess("Тип ПКИ сохранён."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось сохранить тип ПКИ: " + ex.GetBaseException().Message); }
+    }
+
+    private async Task SaveSimpleCatalog()
+    {
+        var name = _name.Trim(); if (name.Length == 0) { ShowError("Введите наименование."); return; }
+        try { await using var db = await DbFactory.CreateDbContextAsync();
+            if (_tab == "countries") {
+                if (await db.Countries.AnyAsync(x => x.Name.ToLower() == name.ToLower() && (_editingId == null || x.Id != _editingId.Value))) { ShowError("Такая страна уже существует."); return; }
+                if (_editingId is Guid id) { var x = await db.Countries.FirstAsync(x => x.Id == id); x.Name = name; } else db.Countries.Add(new Country { Id = Guid.NewGuid(), Name = name });
+            } else {
+                if (await db.Manufacturers.AnyAsync(x => x.Name.ToLower() == name.ToLower() && (_editingId == null || x.Id != _editingId.Value))) { ShowError("Такой производитель уже существует."); return; }
+                if (_editingId is Guid id) { var x = await db.Manufacturers.FirstAsync(x => x.Id == id); x.Name = name; } else db.Manufacturers.Add(new Manufacturer { Id = Guid.NewGuid(), Name = name });
+            }
+            await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ResetEditor(); ShowSuccess("Запись справочника сохранена."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось сохранить запись: " + ex.GetBaseException().Message); }
+    }
+
+    private async Task SaveModel()
+    {
+        if (!Guid.TryParse(_modelTypeId, out var typeId) || string.IsNullOrWhiteSpace(_name)) { ShowError("Выберите тип ПКИ и укажите модель."); return; }
+        Guid? manufacturerId = Guid.TryParse(_modelManufacturerId, out var mf) ? mf : null;
+        Guid? countryId = Guid.TryParse(_modelCountryId, out var country) ? country : null;
+        var name = _name.Trim();
+        try { await using var db = await DbFactory.CreateDbContextAsync();
+            var duplicate = await db.ProductModels.AnyAsync(x => x.PkiTypeId == typeId && x.Name.ToLower() == name.ToLower() && x.ManufacturerId == manufacturerId && x.CountryId == countryId && (_editingId == null || x.Id != _editingId.Value));
+            if (duplicate) { ShowError("Такая модель с указанными типом, производителем и страной уже существует."); return; }
+            if (_editingId is Guid id)
+            {
+                var x = await db.ProductModels.FirstAsync(x => x.Id == id);
+                if (x.PkiTypeId != typeId && await db.Items.AnyAsync(item => item.ProductModelId == id))
+                {
+                    ShowError("Нельзя менять тип модели, пока она используется в едином реестре ПКИ: это может нарушить уровни вложенности состава.");
+                    return;
+                }
+                x.PkiTypeId = typeId; x.Name = name; x.ManufacturerId = manufacturerId; x.CountryId = countryId;
+            }
+            else db.ProductModels.Add(new ProductModel { Id = Guid.NewGuid(), PkiTypeId = typeId, Name = name, ManufacturerId = manufacturerId, CountryId = countryId });
+            await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ResetEditor(); ShowSuccess("Модель сохранена."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось сохранить модель: " + ex.GetBaseException().Message); }
+    }
+
+    private async Task DeleteType(Guid id)
+    {
+        try { await using var db = await DbFactory.CreateDbContextAsync(); if (await db.ProductModels.AnyAsync(x => x.PkiTypeId == id)) { ShowError("Нельзя удалить тип: он используется в справочнике моделей."); return; }
+            var x = await db.PkiTypes.FirstOrDefaultAsync(x => x.Id == id); if (x is null) return; db.PkiTypes.Remove(x); await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ShowSuccess("Тип ПКИ удалён."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось удалить тип: " + ex.GetBaseException().Message); }
+    }
+    private async Task DeleteCountry(Guid id)
+    {
+        try { await using var db = await DbFactory.CreateDbContextAsync(); if (await db.ProductModels.AnyAsync(x => x.CountryId == id)) { ShowError("Нельзя удалить страну: она используется в моделях."); return; }
+            var x = await db.Countries.FirstOrDefaultAsync(x => x.Id == id); if (x is null) return; db.Countries.Remove(x); await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ShowSuccess("Страна удалена."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось удалить страну: " + ex.GetBaseException().Message); }
+    }
+    private async Task DeleteManufacturer(Guid id)
+    {
+        try { await using var db = await DbFactory.CreateDbContextAsync(); if (await db.ProductModels.AnyAsync(x => x.ManufacturerId == id)) { ShowError("Нельзя удалить производителя: он используется в моделях."); return; }
+            var x = await db.Manufacturers.FirstOrDefaultAsync(x => x.Id == id); if (x is null) return; db.Manufacturers.Remove(x); await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ShowSuccess("Производитель удалён."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось удалить производителя: " + ex.GetBaseException().Message); }
+    }
+    private async Task DeleteModel(Guid id)
+    {
+        try { await using var db = await DbFactory.CreateDbContextAsync(); if (await db.Items.AnyAsync(x => x.ProductModelId == id)) { ShowError("Нельзя удалить модель: она используется в едином реестре ПКИ."); return; }
+            var x = await db.ProductModels.FirstOrDefaultAsync(x => x.Id == id); if (x is null) return; db.ProductModels.Remove(x); await db.SaveChangesAsync();
+            LiveSync.Publish(LiveSyncService.Directories, _syncOrigin); ShowSuccess("Модель удалена."); await Load();
+        } catch (Exception ex) { ShowError("Не удалось удалить модель: " + ex.GetBaseException().Message); }
+    }
+    private void ShowError(string text) { _message = text; _isError = true; }
+    private void ShowSuccess(string text) { _message = text; _isError = false; }
+    public void Dispose() => LiveSync.Changed -= OnLiveSyncChanged;
+
+}

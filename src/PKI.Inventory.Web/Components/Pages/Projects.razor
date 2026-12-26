@@ -1,0 +1,325 @@
+@page "/projects"
+@implements IDisposable
+@inject IDbContextFactory<PkiDbContext> DbFactory
+@inject LiveSyncService LiveSync
+@inject DocumentArchiveService DocumentArchive
+@inject IJSRuntime JS
+@inject AuthenticationStateProvider AuthenticationStateProvider
+<PageTitle>PKI.Inventory — Проекты</PageTitle>
+
+<div class="page-heading">
+    <div><h1>Проекты</h1><p class="lead">Создание и ведение проектов, в рамках которых учитываются изделия.</p></div>
+    <button @onclick="StartCreate">＋ Новый проект</button>
+</div>
+
+@if (_message is not null)
+{
+    <div class="notice @(_isError ? "notice-error" : "notice-success")">@_message</div>
+}
+
+@if (_editorOpen)
+{
+    <section class="panel">
+        <h2>@(_editingId is null ? "Создание проекта" : "Редактирование проекта")</h2>
+        <div class="editor-grid project-editor">
+            <label>Наименование проекта
+                <input data-live-edit-key="project-name" @bind="_name" maxlength="300" placeholder="Наименование проекта" />
+            </label>
+            <label>Номер договора
+                <input data-live-edit-key="project-contract" @bind="_contract" maxlength="200" placeholder="Номер договора (необязательно)" />
+            </label>
+            <label>Статус
+                <input data-live-edit-key="project-status" @bind="_status" maxlength="100" placeholder="Например: В работе" />
+            </label>
+        </div>
+        @if (_editorError is not null) { <div class="notice notice-error">@_editorError</div> }
+        <div class="modal-footer">
+            <button class="button-light" @onclick="CancelEdit">Отмена</button>
+            <button @onclick="Save" disabled="@string.IsNullOrWhiteSpace(_name)">@(_editingId is null ? "Создать проект" : "Сохранить изменения")</button>
+        </div>
+    </section>
+}
+
+
+@if (_deleteTarget is not null)
+{
+    <div class="modal-backdrop" @onclick="CancelDelete">
+        <section class="modal-card compact-modal" @onclick:stopPropagation="true">
+            <header class="modal-header"><div><h2>Удалить проект?</h2><p>Проект: <strong>@_deleteTarget.Name</strong></p></div><button type="button" class="icon-button" title="Закрыть" @onclick="CancelDelete">×</button></header>
+            @if (_deleteCountsLoading)
+            {
+                <p>Проверка связанных данных…</p>
+            }
+            else
+            {
+                <p>Будут удалены:</p>
+                <ul>
+                    <li>ПКИ: @_deleteItemCount</li>
+                    <li>Позиции составов: @_deleteCompositionCount</li>
+                    <li>Записи готовой продукции: @_deleteFinishedCount</li>
+                    <li>Записи журнала действий этого проекта: @_deleteAuditCount</li>
+                </ul>
+                <p class="notice project-delete-warning">Удаление связанных учётных данных выполняется одной транзакцией. При любой ошибке все изменения будут отменены. Архивы документов не удаляются и не изменяются.</p>
+            }
+            @if (_deleteError is not null) { <div class="notice notice-error">@_deleteError</div> }
+            <footer class="modal-footer"><button type="button" class="button-light" @onclick="CancelDelete" disabled="@_deleting">Отмена</button><button type="button" class="button-danger" @onclick="DeleteConfirmed" disabled="@(_deleteCountsLoading || !_deleteCountsValid || _deleting)">@( _deleting ? "Удаление…" : "Подтвердить удаление")</button></footer>
+        </section>
+    </div>
+}
+
+<style>
+.project-delete-warning{margin-top:12px;padding:12px 14px;border:1px solid #e6c987;border-radius:8px;background:#fff8e8;color:#684b12}
+</style>
+
+<section class="panel table-panel">
+    <div class="section-heading"><h2>Список проектов</h2><span class="muted">Всего: @_projects.Count</span></div>
+    @if (_loading) { <p class="empty-state">Загрузка проектов…</p> }
+    else if (_projects.Count == 0) { <div class="empty-state"><strong>Проекты пока не созданы</strong><p>Нажмите «Новый проект», чтобы создать первый проект.</p></div> }
+    else
+    {
+        <div class="table-scroll"><table>
+            <thead><tr><th>Наименование</th><th>Дата создания</th><th>Статус</th><th>Номер договора</th><th></th></tr></thead>
+            <tbody>
+            @foreach (var project in _projects)
+            {
+                <tr>
+                    <td>@project.Name</td>
+                    <td>@project.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm")</td>
+                    <td>@project.Status</td>
+                    <td>@(project.ContractNumber ?? "—")</td>
+                    <td class="actions-cell"><button class="button-light button-small" @onclick="() => StartEdit(project)">Изменить</button><AuthorizeView Roles="Admin"><Authorized><button class="button-danger button-small" @onclick="() => AskDelete(project)">Удалить</button></Authorized></AuthorizeView></td>
+                </tr>
+            }
+            </tbody>
+        </table></div>
+    }
+</section>
+
+@code {
+    private readonly Guid _syncOrigin = Guid.NewGuid();
+    private bool _syncRefreshing;
+    private bool _syncRefreshPending;
+    private void OnLiveSyncChanged(LiveSyncService.Change change)
+    {
+        if (change.Origin == _syncOrigin || !(change.Topic == LiveSyncService.Projects)) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (_syncRefreshing) { _syncRefreshPending = true; return; }
+            _syncRefreshing = true;
+            try { var scrollState = await JS.InvokeAsync<string>("pkiFeedback.captureScrollState"); await Load(); await JS.InvokeVoidAsync("pkiFeedback.restoreScrollState", scrollState); }
+            catch { /* Live refresh failures must not interrupt the active user workflow. */ }
+            finally
+            {
+                _syncRefreshing = false;
+                StateHasChanged();
+                if (_syncRefreshPending)
+                {
+                    _syncRefreshPending = false;
+                    OnLiveSyncChanged(new LiveSyncService.Change(change.Topic, Guid.Empty, DateTimeOffset.UtcNow));
+                }
+            }
+        });
+    }
+
+    private List<Project> _projects = [];
+    private bool _loading = true;
+    private bool _editorOpen;
+    private Guid? _editingId;
+    private string _name = "";
+    private string _contract = "";
+    private string _status = "В работе";
+    private string? _message;
+    private string? _editorError;
+    private bool _isError;
+    private Project? _deleteTarget;
+    private bool _deleteCountsLoading, _deleteCountsValid, _deleting;
+    private int _deleteItemCount, _deleteCompositionCount, _deleteFinishedCount, _deleteAuditCount;
+    private string? _deleteError;
+
+    protected override async Task OnInitializedAsync() { LiveSync.Changed += OnLiveSyncChanged; await Load(); }
+
+    private async Task Load()
+    {
+        _loading = true;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            _projects = await db.Projects.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+        }
+        catch (Exception ex) { _message = "Не удалось загрузить проекты: " + ex.GetBaseException().Message; _isError = true; }
+        finally { _loading = false; }
+    }
+
+    private void StartCreate()
+    {
+        _editingId = null; _name = ""; _contract = ""; _status = "В работе";
+        _editorError = null; _message = null; _editorOpen = true;
+    }
+
+    private void StartEdit(Project project)
+    {
+        _editingId = project.Id; _name = project.Name; _contract = project.ContractNumber ?? "";
+        _status = project.Status; _editorError = null; _message = null; _editorOpen = true;
+    }
+
+    private void CancelEdit() { _editorOpen = false; _editorError = null; }
+
+    private async Task Save()
+    {
+        _editorError = null;
+        var cleanName = _name.Trim();
+        if (cleanName.Length == 0) { _editorError = "Укажите наименование проекта."; return; }
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            var duplicate = await db.Projects.AnyAsync(x => x.Name.ToLower() == cleanName.ToLower() && (_editingId == null || x.Id != _editingId.Value));
+            if (duplicate) { _editorError = "Проект с таким наименованием уже существует."; return; }
+
+            string? previousProjectName = null;
+            if (_editingId is Guid id)
+            {
+                var entity = await db.Projects.FirstOrDefaultAsync(x => x.Id == id);
+                if (entity is null) { _editorError = "Проект уже отсутствует в базе данных. Обновите список."; return; }
+                previousProjectName = entity.Name;
+                entity.Name = cleanName;
+                entity.ContractNumber = string.IsNullOrWhiteSpace(_contract) ? null : _contract.Trim();
+                entity.Status = string.IsNullOrWhiteSpace(_status) ? "В работе" : _status.Trim();
+            }
+            else
+            {
+                db.Projects.Add(new Project
+                {
+                    Id = Guid.NewGuid(), Name = cleanName,
+                    ContractNumber = string.IsNullOrWhiteSpace(_contract) ? null : _contract.Trim(),
+                    Status = string.IsNullOrWhiteSpace(_status) ? "В работе" : _status.Trim(),
+                    CreatedAt = DateTimeOffset.UtcNow
+                });
+            }
+            await db.SaveChangesAsync();
+            var archiveWarning = "";
+            if (!string.IsNullOrWhiteSpace(previousProjectName) && !string.Equals(previousProjectName, cleanName, StringComparison.Ordinal))
+            {
+                try { DocumentArchive.RenameProjectFolder(previousProjectName, cleanName); }
+                catch (Exception archiveEx) { archiveWarning = " Проект сохранён, но каталог архива документов не удалось переименовать: " + archiveEx.GetBaseException().Message; }
+            }
+            LiveSync.Publish(LiveSyncService.Projects, _syncOrigin);
+            _editorOpen = false; _message = (_editingId is null ? "Проект создан." : "Изменения проекта сохранены.") + archiveWarning;
+            _isError = !string.IsNullOrWhiteSpace(archiveWarning); await Load();
+        }
+        catch (DbUpdateException ex)
+        {
+            var detail = ex.GetBaseException().Message;
+            _editorError = detail.Contains("ux_projects_name_ci", StringComparison.OrdinalIgnoreCase)
+                ? "Проект с таким наименованием уже существует."
+                : "Не удалось сохранить проект: " + detail;
+        }
+        catch (Exception ex) { _editorError = "Ошибка сохранения: " + ex.GetBaseException().Message; }
+    }
+
+    private async Task AskDelete(Project project)
+    {
+        var auth = await AuthenticationStateProvider.GetAuthenticationStateAsync();
+        if (!auth.User.IsInRole("Admin")) { _message = "Удаление проектов доступно только администратору."; _isError = true; return; }
+        _deleteTarget = project; _deleteError = null; _deleteCountsLoading = true; _deleteCountsValid = false;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            var itemIds = db.Items.AsNoTracking().Where(x => x.ProjectId == project.Id).Select(x => x.Id);
+            _deleteItemCount = await itemIds.CountAsync();
+            _deleteCompositionCount = await db.CompositionPositions.AsNoTracking().CountAsync(x => itemIds.Contains(x.ParentItemId) || (x.ChildItemId.HasValue && itemIds.Contains(x.ChildItemId.Value)));
+            _deleteFinishedCount = await db.FinishedProducts.AsNoTracking().CountAsync(x => itemIds.Contains(x.ItemId));
+            _deleteAuditCount = await db.AuditLog.AsNoTracking().CountAsync(x => x.ProjectId == project.Id);
+            _deleteCountsValid = true;
+        }
+        catch (Exception ex) { _deleteError = "Не удалось проверить связанные данные: " + ex.GetBaseException().Message; }
+        finally { _deleteCountsLoading = false; }
+    }
+
+    private void CancelDelete()
+    {
+        if (_deleting) return;
+        _deleteTarget = null; _deleteError = null;
+    }
+
+    private async Task DeleteConfirmed()
+    {
+        if (_deleteTarget is null || _deleting) return;
+        var auth = await AuthenticationStateProvider.GetAuthenticationStateAsync();
+        if (!auth.User.IsInRole("Admin")) { _deleteError = "Операция доступна только администратору."; return; }
+        _deleting = true; _deleteError = null;
+        var projectId = _deleteTarget.Id;
+        var committed = false;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            var project = await db.Projects.FirstOrDefaultAsync(x => x.Id == projectId);
+            if (project is null) throw new InvalidOperationException("Проект уже удалён или не найден. Обновите список.");
+            var itemIds = db.Items.AsNoTracking().Where(x => x.ProjectId == projectId).Select(x => x.Id);
+            var currentItems = await itemIds.CountAsync();
+            var currentCompositions = await db.CompositionPositions.AsNoTracking().CountAsync(x => itemIds.Contains(x.ParentItemId) || (x.ChildItemId.HasValue && itemIds.Contains(x.ChildItemId.Value)));
+            var currentFinished = await db.FinishedProducts.AsNoTracking().CountAsync(x => itemIds.Contains(x.ItemId));
+            var currentAudit = await db.AuditLog.AsNoTracking().CountAsync(x => x.ProjectId == projectId);
+            if (currentItems != _deleteItemCount || currentCompositions != _deleteCompositionCount || currentFinished != _deleteFinishedCount || currentAudit != _deleteAuditCount)
+                throw new InvalidOperationException("Связанные данные изменились после показа предупреждения. Закройте окно и откройте удаление проекта повторно, чтобы обновить количества.");
+            // Сначала удаляем строки, где изделия проекта выступают родителями.
+            // Затем снимаем ссылки на изделия проекта из оставшихся позиций.
+            // Это не даёт FK ON DELETE SET NULL запустить триггер проверки состава
+            // после того, как каскад уже удалил родительское изделие.
+            var projectItemIds = await db.Items.AsNoTracking()
+                .Where(x => x.ProjectId == projectId)
+                .Select(x => x.Id)
+                .ToArrayAsync();
+
+            if (projectItemIds.Length > 0)
+            {
+                await db.CompositionPositions
+                    .Where(x => projectItemIds.Contains(x.ParentItemId))
+                    .ExecuteDeleteAsync();
+
+                await db.Database.ExecuteSqlInterpolatedAsync($@"
+                    UPDATE public.composition_positions AS cp
+                    SET designation_snapshot = i.designation,
+                        type_snapshot = pt.name,
+                        model_snapshot = pm.name,
+                        manufacturer_snapshot = m.name,
+                        country_snapshot = c.name,
+                        serial_snapshot = i.serial_number
+                    FROM public.items AS i
+                    JOIN public.product_models AS pm ON pm.id = i.product_model_id
+                    JOIN public.pki_types AS pt ON pt.id = pm.pki_type_id
+                    LEFT JOIN public.manufacturers AS m ON m.id = pm.manufacturer_id
+                    LEFT JOIN public.countries AS c ON c.id = pm.country_id
+                    WHERE cp.child_item_id = i.id AND i.id = ANY({projectItemIds});");
+
+                await db.CompositionPositions
+                    .Where(x => x.ChildItemId.HasValue && projectItemIds.Contains(x.ChildItemId.Value))
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.ChildItemId, (Guid?)null));
+            }
+
+            db.Projects.Remove(project);
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+            committed = true;
+        }
+        catch (Exception ex)
+        {
+            _deleteError = "Не удалось удалить проект: " + ex.GetBaseException().Message;
+            _message = _deleteError; _isError = true;
+            // Проект остаётся в базе: удаление выполняется транзакционно и откатывается при ошибке.
+            await Load();
+        }
+        finally { _deleting = false; }
+
+        if (committed)
+        {
+            _deleteTarget = null;
+            _message = "Проект успешно удалён"; _isError = false;
+            LiveSync.Publish(LiveSyncService.Projects, _syncOrigin);
+            await Load();
+        }
+    }
+
+    public void Dispose() => LiveSync.Changed -= OnLiveSyncChanged;
+
+}
