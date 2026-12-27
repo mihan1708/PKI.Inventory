@@ -242,7 +242,9 @@ function Start-Server {
         $commandLine = New-Object -TypeName System.Text.StringBuilder -ArgumentList @(('"{0}" /c ""{1}""' -f $comspec, $batchPath))
         $startup = New-Object -TypeName 'PkiTray.NativeMethods+STARTUPINFO'
         $startup.cb = [Runtime.InteropServices.Marshal]::SizeOf($startup)
-        $startup.dwFlags = 0x00000001 # STARTF_USESHOWWINDOW
+        $startup.dwFlags = 0x00000009 # STARTF_USESHOWWINDOW | STARTF_USECOUNTCHARS
+        $startup.dwXCountChars = 120
+        $startup.dwYCountChars = 30
         $startup.wShowWindow = 0 # SW_HIDE
         # CREATE_SUSPENDED | CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
         $flags = [uint32](0x00000004 -bor 0x00000010 -bor 0x00000200)
