@@ -517,9 +517,9 @@
         _contextMenuOpen = true;
     }
     private void HideContextMenu() { _contextMenuOpen = false; _contextItemId = null; }
-    private void ContextEdit(Guid id) { HideContextMenu(); OpenEdit(id); }
+    private async Task ContextEdit(Guid id) { HideContextMenu(); await OpenEdit(id); }
     private void ContextCopy(Guid id) { HideContextMenu(); OpenCopyFrom(id); }
-    private void ContextDelete(Guid id) { HideContextMenu(); AskDelete(id); }
+    private async Task ContextDelete(Guid id) { HideContextMenu(); await AskDelete(id); }
 
     private async Task<Guid?> ResolveManufacturerAsync(PkiDbContext db, string value)
     {
