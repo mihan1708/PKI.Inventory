@@ -6,9 +6,29 @@
 @inject PKI.Inventory.Web.Services.BackupManager BackupManager
 @inject PKI.Inventory.Web.Services.GitUpdateManager GitUpdateManager
 <PageTitle>PKI.Inventory — Администрирование</PageTitle>
-<div class="page-heading"><div><h1>Администрирование</h1><p class="lead">Учётные записи, активные сессии и журнал действий.</p></div></div>
+<div class="page-heading"><div><h1>Администрирование</h1><p class="lead">Управляйте доступом, резервными копиями и состоянием приложения.</p></div></div>
 @if (_message is not null) { <div class="notice @(_isError ? "notice-error" : "notice-success")">@_message</div> }
-<section class="panel">
+<div class="admin-tiles" role="group" aria-label="Разделы администрирования">
+    <button type="button" class="admin-tile @(_activeSection == "accounts" ? "active" : null)" aria-pressed="@(_activeSection == "accounts")" @onclick='() => SelectSection("accounts")'>
+        <span class="admin-tile-top"><span class="admin-tile-icon">♙</span><span class="admin-tile-count">@_users.Count учётных записей</span></span>
+        <strong>Учётные записи и сессии</strong><span>Пользователи, роли и активные подключения</span><span class="admin-tile-link">Открыть управление →</span>
+    </button>
+    <button type="button" class="admin-tile @(_activeSection == "backup" ? "active" : null)" aria-pressed="@(_activeSection == "backup")" @onclick='() => SelectSection("backup")'>
+        <span class="admin-tile-top"><span class="admin-tile-icon">▣</span><span class="admin-tile-count">@(_backupState?.LastSuccessAt is null ? "Нет успешных копий" : "Последняя: " + _backupState.LastSuccessAt.Value.ToLocalTime().ToString("dd.MM HH:mm"))</span></span>
+        <strong>Резервное копирование</strong><span>Создание копии и расписание</span><span class="admin-tile-link">Открыть управление →</span>
+    </button>
+    <button type="button" class="admin-tile @(_activeSection == "update" ? "active" : null)" aria-pressed="@(_activeSection == "update")" @onclick='() => SelectSection("update")'>
+        <span class="admin-tile-top"><span class="admin-tile-icon">↻</span><span class="admin-tile-count">@(_updateStatus.IsRunning ? "Выполняется" : "Проверка доступна")</span></span>
+        <strong>Обновление</strong><span>Проверить и установить версию приложения</span><span class="admin-tile-link">Открыть управление →</span>
+    </button>
+    <button type="button" class="admin-tile @(_activeSection == "audit" ? "active" : null)" aria-pressed="@(_activeSection == "audit")" @onclick='() => SelectSection("audit")'>
+        <span class="admin-tile-top"><span class="admin-tile-icon">≡</span><span class="admin-tile-count">@_audit.Count последних</span></span>
+        <strong>Журнал аудита</strong><span>События безопасности и административные действия</span><span class="admin-tile-link">Открыть журнал →</span>
+    </button>
+</div>
+@if (_activeSection == "accounts")
+{
+<section class="panel admin-detail">
     <div class="section-heading"><h2>Пользователи</h2><span class="muted">Всего: @_users.Count</span></div>
     <div class="editor-grid">
         <label>Логин<input @bind="_newName" maxlength="100" /></label>
@@ -26,16 +46,25 @@
     {
         <div class="panel"><h3>Изменение учётной записи</h3><div class="editor-grid"><label>Логин<input @bind="_editName" maxlength="100" /></label><label>Новый пароль (оставьте пустым без изменений)<input @bind="_editPassword" type="password" maxlength="200" /></label><label>Роль<select @bind="_editRole"><option value="User">Пользователь</option><option value="Admin">Администратор</option></select></label></div><div class="modal-footer"><button class="button-light" @onclick="CancelEdit">Отмена</button><button @onclick="SaveEdit">Сохранить</button></div></div>
     }
-    <div class="modal-footer"><button type="button" @onclick="CreateBackup" disabled="@_backupInProgress">@(_backupInProgress ? "Создание резервной копии…" : "Создать резервную копию БД")</button><span class="muted">Путь к pg_dump определяется автоматически (в том числе PostgreSQL 18 в Program Files); при необходимости его можно указать в appsettings.json.</span></div>
+    <section class="admin-subsection table-panel"><div class="section-heading"><h2>Активные сессии <span class="muted">(@_sessions.Count)</span></h2><button class="button-light button-small" @onclick="Load">Обновить</button></div>
+    @if (_sessions.Count == 0) { <p class="empty-state">Активных сессий нет.</p> } else { <div class="table-scroll"><table><thead><tr><th>Пользователь</th><th>Начало</th><th>Последняя активность</th><th>IP</th><th>Браузер / клиент</th><th></th></tr></thead><tbody>@foreach (var s in _sessions) { <tr><td>@s.UserName</td><td>@s.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@s.LastSeenAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@(s.RemoteIp ?? "—")</td><td>@(s.UserAgent ?? "—")</td><td><button class="button-danger button-small" @onclick="() => EndSession(s.Id)">Завершить</button></td></tr> }</tbody></table></div> }
+    </section>
 </section>
-<section class="panel">
+}
+else if (_activeSection == "update")
+{
+<section class="panel admin-detail">
     <div class="section-heading"><h2>Обновление приложения</h2></div>
     <p>Получить последнюю версию из <code>origin/main</code> и собрать приложение. После успешной сборки перезапустите сервер через значок Tray Launcher.</p>
     <div class="modal-footer"><button @onclick="UpdateApplication" disabled="@_updateStatus.IsRunning">@(_updateStatus.IsRunning ? "Обновление…" : "Проверить и установить обновление")</button></div>
     <div class="notice @(_updateStatus.IsError ? "notice-error" : "notice-success")" role="status">@_updateStatus.Message</div>
 </section>
-<section class="panel">
+}
+else if (_activeSection == "backup")
+{
+<section class="panel admin-detail">
     <div class="section-heading"><h2>Автоматическое резервное копирование</h2></div>
+    <div class="admin-backup-action"><div><strong>Ручная копия базы данных</strong><p class="muted">Путь к pg_dump определяется автоматически. При необходимости его можно указать в appsettings.json.</p></div><button type="button" @onclick="CreateBackup" disabled="@_backupInProgress">@(_backupInProgress ? "Создание резервной копии…" : "Создать копию сейчас")</button></div>
     <div class="editor-grid">
         <label class="checkbox-label"><input type="checkbox" @bind="_backupSettings.Enabled" /> Включить автоматическое резервное копирование</label>
         <label>Периодичность<select @bind="_backupSettings.Frequency"><option value="Daily">Ежедневно</option><option value="Weekly">Еженедельно</option><option value="Monthly">Ежемесячно</option></select></label>
@@ -61,10 +90,11 @@
         <tr><th>Результат</th><td>@(_backupState?.LastResult ?? "Нет данных")</td></tr>
     </tbody></table></div>
 </section>
-<section class="panel table-panel"><div class="section-heading"><h2>Активные сессии</h2><button class="button-light button-small" @onclick="Load">Обновить</button></div>
-@if (_sessions.Count == 0) { <p class="empty-state">Активных сессий нет.</p> } else { <div class="table-scroll"><table><thead><tr><th>Пользователь</th><th>Начало</th><th>Последняя активность</th><th>IP</th><th>Браузер / клиент</th><th></th></tr></thead><tbody>@foreach (var s in _sessions) { <tr><td>@s.UserName</td><td>@s.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@s.LastSeenAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@(s.RemoteIp ?? "—")</td><td>@(s.UserAgent ?? "—")</td><td><button class="button-danger button-small" @onclick="() => EndSession(s.Id)">Завершить</button></td></tr> }</tbody></table></div> }
-</section>
-<section class="panel table-panel"><div class="section-heading"><h2>Журнал аудита</h2></div><div class="table-scroll"><table><thead><tr><th>Дата</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>Детали</th></tr></thead><tbody>@foreach (var a in _audit) { <tr><td>@a.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@(a.UserName ?? "Система")</td><td>@a.Action</td><td>@a.EntityType · @a.EntityId</td><td>@a.Details</td></tr> }</tbody></table></div></section>
+}
+else
+{
+<section class="panel table-panel admin-detail"><div class="section-heading"><h2>Журнал аудита</h2><span class="muted">Показаны @_audit.Count последних записей</span></div><div class="table-scroll"><table><thead><tr><th>Дата</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>Детали</th></tr></thead><tbody>@foreach (var a in _audit) { <tr><td>@a.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</td><td>@(a.UserName ?? "Система")</td><td>@a.Action</td><td>@a.EntityType · @a.EntityId</td><td>@a.Details</td></tr> }</tbody></table></div></section>
+}
 @code {
     private sealed record UserRow(Guid Id, string UserName, string Role, bool IsBlocked, DateTimeOffset? LastLoginAt);
     private sealed record SessionRow(Guid Id, string UserName, DateTimeOffset CreatedAt, DateTimeOffset LastSeenAt, string? RemoteIp, string? UserAgent);
@@ -73,10 +103,12 @@
     private string _newName = ""; private string _newPassword = ""; private string _newRole = "User";
     private Guid? _editingId; private string _editName = ""; private string _editPassword = ""; private string _editRole = "User";
     private string? _message; private bool _isError; private bool _backupInProgress;
+    private string _activeSection = "accounts";
     private string? _backupSettingsMessage; private bool _backupSettingsError;
     private PKI.Inventory.Web.Services.BackupScheduleOptions _backupSettings = new();
     private PKI.Inventory.Web.Services.BackupScheduleState? _backupState;
     private PKI.Inventory.Web.Services.GitUpdateStatus _updateStatus = new(false, false, "Проверка обновлений ещё не выполнялась.", DateTimeOffset.UtcNow);
+    private void SelectSection(string section) => _activeSection = section;
     protected override async Task OnInitializedAsync() { _backupState = await BackupManager.GetStateAsync(); _backupSettings = _backupState.Settings; _updateStatus = GitUpdateManager.GetStatus(); await Load(); }
     private async Task<Guid> CurrentUserId() { var state = await AuthenticationStateProvider.GetAuthenticationStateAsync(); return Guid.Parse(state.User.FindFirstValue(ClaimTypes.NameIdentifier)!); }
     private async Task Load() {
