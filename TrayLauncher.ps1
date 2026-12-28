@@ -466,6 +466,9 @@ $timer.add_Tick({
 })
 $timer.Start()
 
+# При ручном запуске и входе в Windows сразу запускаем сервер вместе с треем.
+Start-Server
+
 try {
     [System.Windows.Forms.Application]::Run()
 }
